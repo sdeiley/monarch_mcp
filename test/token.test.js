@@ -23,6 +23,8 @@ describe('token module', () => {
     } else {
       delete process.env.MONARCH_TOKEN;
     }
+    delete process.env.MONARCH_COOKIE;
+    delete process.env.MONARCH_CSRF_TOKEN;
     // Clean up fixture token file
     if (fs.existsSync(FIXTURE_TOKEN_PATH)) {
       fs.unlinkSync(FIXTURE_TOKEN_PATH);
@@ -85,6 +87,57 @@ describe('token module', () => {
       const status = token.tokenStatus('/nonexistent/path/token.json');
       assert.equal(status.source, 'none');
       assert.equal(status.token, null);
+    });
+
+    it('masks cookie session without exposing sessionid', () => {
+      savedEnv = process.env.MONARCH_TOKEN;
+      delete process.env.MONARCH_TOKEN;
+      fs.writeFileSync(FIXTURE_TOKEN_PATH, JSON.stringify({
+        authType: 'cookie',
+        cookie: 'sessionid=secret999; csrftoken=csrf12345678',
+        csrfToken: 'csrf12345678',
+        capturedAt: new Date().toISOString(),
+        source: 'chrome-extension',
+      }));
+      const status = token.tokenStatus(FIXTURE_TOKEN_PATH);
+      assert.equal(status.authType, 'cookie');
+      assert.equal(status.token, 'cookie (csrf csrf1234...)');
+      assert.ok(!status.token.includes('secret999'));
+    });
+  });
+
+  describe('cookie session & buildAuthHeaders', () => {
+    it('loads cookie session file and builds Cookie + x-csrftoken headers', () => {
+      savedEnv = process.env.MONARCH_TOKEN;
+      delete process.env.MONARCH_TOKEN;
+      fs.writeFileSync(FIXTURE_TOKEN_PATH, JSON.stringify({
+        authType: 'cookie',
+        cookie: 'sessionid=s1; csrftoken=c1',
+        deviceUuid: 'dev-42',
+        clientVersion: '1.0.0',
+      }));
+
+      const auth = token.loadToken(FIXTURE_TOKEN_PATH);
+      assert.equal(auth.authType, 'cookie');
+      assert.equal(auth.csrfToken, 'c1');
+
+      const headers = token.buildAuthHeaders(auth);
+      assert.equal(headers.Cookie, 'sessionid=s1; csrftoken=c1');
+      assert.equal(headers['x-csrftoken'], 'c1');
+      assert.equal(headers.Origin, 'https://app.monarch.com');
+      assert.equal(headers.Referer, 'https://app.monarch.com/');
+      assert.equal(headers['device-uuid'], 'dev-42');
+      assert.equal(headers['monarch-client-version'], '1.0.0');
+      assert.equal(headers.Authorization, undefined);
+    });
+
+    it('loads MONARCH_COOKIE env var when set', () => {
+      savedEnv = process.env.MONARCH_TOKEN;
+      delete process.env.MONARCH_TOKEN;
+      process.env.MONARCH_COOKIE = 'sessionid=s2; csrftoken=c2';
+      const auth = token.loadToken(FIXTURE_TOKEN_PATH);
+      assert.equal(auth.authType, 'cookie');
+      assert.equal(auth.csrfToken, 'c2');
     });
   });
 });

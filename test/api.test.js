@@ -72,6 +72,53 @@ describe('Monarch API write client', () => {
       );
     });
 
+    it('sends Cookie, x-csrftoken, Origin, Referer, and client headers for cookie auth', async () => {
+      mockFetch({
+        updateTransaction: { transaction: { id: 't1' }, errors: null },
+      });
+
+      const cookieAuth = {
+        authType: 'cookie',
+        cookie: 'sessionid=secret-sess; csrftoken=csrf-tok',
+        csrfToken: 'csrf-tok',
+        deviceUuid: 'dev-99',
+        clientVersion: '2.0.0',
+      };
+      await api.updateTransaction(cookieAuth, { id: 't1', notes: 'x' });
+
+      const { opts } = lastCall();
+      assert.equal(opts.headers['Cookie'], cookieAuth.cookie);
+      assert.equal(opts.headers['x-csrftoken'], 'csrf-tok');
+      assert.equal(opts.headers['Origin'], 'https://app.monarch.com');
+      assert.equal(opts.headers['Referer'], 'https://app.monarch.com/');
+      assert.equal(opts.headers['device-uuid'], 'dev-99');
+      assert.equal(opts.headers['monarch-client-version'], '2.0.0');
+      assert.equal(opts.headers['Authorization'], undefined);
+    });
+
+    it('throws on HTTP error without echoing cookie/CSRF secrets', async () => {
+      globalThis.fetch = () => Promise.resolve({
+        ok: false,
+        status: 401,
+        text: () => Promise.resolve('Unauthorized'),
+      });
+
+      const cookieAuth = {
+        authType: 'cookie',
+        cookie: 'sessionid=secret-sess; csrftoken=csrf-tok',
+        csrfToken: 'csrf-tok',
+      };
+      await assert.rejects(
+        () => api.updateTransaction(cookieAuth, { id: 't1', notes: 'x' }),
+        (err) => {
+          assert.match(err.message, /HTTP 401/);
+          assert.ok(!err.message.includes('secret-sess'), 'must not echo sessionid');
+          assert.ok(!err.message.includes('csrf-tok'), 'must not echo csrfToken');
+          return true;
+        }
+      );
+    });
+
     it('throws on top-level GraphQL errors array', async () => {
       globalThis.fetch = () => Promise.resolve({
         ok: true,

@@ -4,6 +4,8 @@
  * Returns data — does not write to filesystem.
  */
 
+import { buildAuthHeaders } from './token.js';
+
 export const BATCH_SIZE = 250;
 export const API_URL = 'https://api.monarch.com/graphql';
 
@@ -57,11 +59,7 @@ export async function fetchTransactions({ token, mode = 'recent', months = 3, si
   async function fetchBatch(offset) {
     const resp = await fetch(API_URL, {
       method: 'POST',
-      headers: {
-        'Authorization': `Token ${token}`,
-        'Content-Type': 'application/json',
-        'Client-Platform': 'web',
-      },
+      headers: buildAuthHeaders(token),
       body: JSON.stringify({
         query: QUERY,
         variables: { offset, limit: BATCH_SIZE, filters, orderBy: 'date' },

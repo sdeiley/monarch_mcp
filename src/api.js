@@ -11,6 +11,8 @@
  * Security: never log or include the auth token in error messages.
  */
 
+import { buildAuthHeaders } from './token.js';
+
 export const API_URL = 'https://api.monarch.com/graphql';
 
 const PAYLOAD_ERROR_FIELDS = `
@@ -41,11 +43,7 @@ const TRANSACTION_FIELDS = `
 export async function graphqlRequest(token, query, variables = {}) {
   const resp = await fetch(API_URL, {
     method: 'POST',
-    headers: {
-      'Authorization': `Token ${token}`,
-      'Content-Type': 'application/json',
-      'Client-Platform': 'web',
-    },
+    headers: buildAuthHeaders(token),
     body: JSON.stringify({ query, variables }),
   });
 
