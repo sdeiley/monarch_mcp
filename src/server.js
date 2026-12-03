@@ -234,7 +234,7 @@ function registerTools(server) {
     'refresh_transactions',
     {
       description: 'Refresh the local transaction database by fetching from the Monarch Money API. ' +
-        'Requires a valid auth token (MONARCH_TOKEN env var or ~/.monarch-token file). ' +
+        'Requires valid auth credentials (MONARCH_TOKEN / MONARCH_COOKIE env var or ~/.monarch-token file). ' +
         'Use "recent" for last 3 months (fast) or "full" for complete history (slow).',
       inputSchema: z.object({
         mode: z.enum(['recent', 'full']).default('recent')

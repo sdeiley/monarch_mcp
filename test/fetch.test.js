@@ -81,6 +81,36 @@ describe('fetchTransactions', () => {
     assert.equal(result.transactions.length, BATCH_SIZE + 1);
   });
 
+  it('sends Cookie, x-csrftoken, Origin, Referer, and client headers for cookie auth', async () => {
+    let capturedHeaders;
+    globalThis.fetch = (url, opts) => {
+      capturedHeaders = opts.headers;
+      return Promise.resolve({
+        ok: true,
+        json: () => Promise.resolve({
+          data: { allTransactions: { totalCount: 1, results: [{ id: 'txn-1' }] } },
+        }),
+      });
+    };
+
+    const cookieAuth = {
+      authType: 'cookie',
+      cookie: 'sessionid=secret; csrftoken=csrf-1',
+      csrfToken: 'csrf-1',
+      deviceUuid: 'dev-1',
+      clientVersion: '2.0.0',
+    };
+    const result = await fetchTransactions({ token: cookieAuth, mode: 'recent' });
+    assert.equal(result.transactions.length, 1);
+    assert.equal(capturedHeaders['Cookie'], cookieAuth.cookie);
+    assert.equal(capturedHeaders['x-csrftoken'], 'csrf-1');
+    assert.equal(capturedHeaders['Origin'], 'https://app.monarch.com');
+    assert.equal(capturedHeaders['Referer'], 'https://app.monarch.com/');
+    assert.equal(capturedHeaders['device-uuid'], 'dev-1');
+    assert.equal(capturedHeaders['monarch-client-version'], '2.0.0');
+    assert.equal(capturedHeaders['Authorization'], undefined);
+  });
+
   it('throws on HTTP error', async () => {
     globalThis.fetch = () => Promise.resolve({
       ok: false,

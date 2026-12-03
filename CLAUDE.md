@@ -19,7 +19,7 @@ src/
     stdio.js       # stdio transport entry point
     cli.js         # CLI: init, refresh, serve
 test/
-  *.test.js        # node:test suite (149 tests)
+  *.test.js        # node:test suite (165 tests)
   fixtures/
     monarch.db     # Committed 5-row fixture DB
     create-fixture-db.js  # Regenerates the fixture
@@ -35,14 +35,14 @@ test/
 ## Running Tests
 
 ```bash
-npm test                          # All 149 tests
+npm test                          # All 165 tests
 node --test test/db.test.js       # Single file
 ```
 
 ## Key Design Decisions
 
 - **Configurable data dir:** `MONARCH_DATA_DIR` env var or `~/.monarch` default. Every DB function accepts optional `dbPath` override for testability.
-- **Token at `~/.monarch-token`:** JSON file with `{ "token": "..." }` field. `MONARCH_TOKEN` env var takes priority.
+- **Credentials at `~/.monarch-token`:** JSON file supporting Monarch's current cookie+CSRF session (`{ "authType": "cookie", "cookie": "...", "csrfToken": "..." }`) as well as legacy `{ "token": "..." }`. `MONARCH_TOKEN` / `MONARCH_COOKIE` (+ optional `MONARCH_CSRF_TOKEN`) env vars take priority.
 - **`fetchTransactions` returns data, not files.** The caller (refresh.js) decides where to persist.
 - **`refreshDb` is async** — no `execSync`, direct function calls.
 - **Fixture DB committed.** 5 deterministic rows spanning 3 accounts, 3 category types, tags, and splits. Tests never touch real financial data.
@@ -85,7 +85,7 @@ between mirror.js and import.js so the sync and bulk-refresh paths cannot drift.
 exercise writes must point `MONARCH_DATA_DIR` at a temp COPY of the fixture DB, never the
 committed fixture.
 
-Write-tool conventions (`src/api.js`): endpoint `https://api.monarch.com/graphql`, header `Authorization: Token <token>` (not Bearer) + `Client-Platform: web`. Payload-level `errors` arrays are surfaced as thrown errors. Never log or echo the token.
+Write-tool conventions (`src/api.js`): endpoint `https://api.monarch.com/graphql`, auth headers built via `buildAuthHeaders` (either `Cookie` + `x-csrftoken` + `Origin`/`Referer` + `client-platform`/`monarch-client`, or legacy `Authorization: Token <token>` + `Client-Platform: web`). Payload-level `errors` arrays are surfaced as thrown errors. Never log or echo credentials.
 
 Budget tools (`get_budget` / `set_budget_amount`): budgets have NO mirror table — both tools hit the live API directly. Amounts use the positive-spend convention (planned 445 = plan to spend $445), the opposite of transaction amounts. `set_budget_amount` targets exactly one of a category (`updateOrCreateBudgetItem` with `timeframe: "month"`), a group (requires `groupLevelBudgetingEnabled` on the group), or the household flex budget (`updateOrCreateFlexBudgetItem`, fixed_and_flex system only), then self-verifies by re-reading `budgetData` for that month and comparing the planned amount. GraphQL operations were extracted from the Monarch web app JS bundle (introspection is disabled server-side); the read path was verified against the live API 2026-07-18. Full operation catalog (incl. rollovers, savings-goal/debt-paydown budget amounts, budget settings — not yet exposed as tools) is documented in monarch_chrome_extension `docs/api-reference.md`.
 

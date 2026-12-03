@@ -60,6 +60,8 @@ describe('CLI', () => {
       () => run('refresh', {
         MONARCH_DATA_DIR: TEST_DATA_DIR,
         MONARCH_TOKEN: '',
+        MONARCH_COOKIE: '',
+        MONARCH_CSRF_TOKEN: '',
         HOME: '/tmp/nonexistent-home',
       }),
       /token|error/i

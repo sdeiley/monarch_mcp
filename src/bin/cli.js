@@ -42,7 +42,9 @@ Commands:
   serve     Start the MCP server (stdio transport)
 
 Environment:
-  MONARCH_TOKEN      Auth token (required for refresh)
+  MONARCH_COOKIE     Session Cookie header (with csrftoken) for refresh/writes
+  MONARCH_CSRF_TOKEN CSRF token override (optional if csrftoken is in MONARCH_COOKIE)
+  MONARCH_TOKEN      Legacy auth token (alternative to MONARCH_COOKIE / ~/.monarch-token)
   MONARCH_DATA_DIR   Data directory (default: ~/.monarch)`);
 }
 
@@ -52,9 +54,12 @@ function runInit() {
   console.log(`Data directory ready: ${dataDir}`);
   console.log(`
 Next steps:
-  1. Set your Monarch auth token:
-     export MONARCH_TOKEN=<your-token>
-     Or create ~/.monarch-token with: {"token": "<your-token>"}
+  1. Set your Monarch auth credentials:
+     export MONARCH_COOKIE="sessionid=...; csrftoken=..."
+     Or export MONARCH_TOKEN=<your-legacy-token>
+     Or create ~/.monarch-token with:
+       {"authType": "cookie", "cookie": "<cookie>", "csrfToken": "<csrf>"}
+     (legacy {"token": "<your-token>"} is also supported)
 
   2. Fetch your transactions:
      monarch-mcp refresh

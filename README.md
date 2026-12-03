@@ -13,7 +13,7 @@ Most Monarch Money MCP servers are **API passthroughs** — each tool call hits 
 - **MCP Resources** — the only Monarch MCP that exposes schema, accounts, categories, and tags as MCP resources. This gives AI clients the metadata they need to write good queries without burning tool calls.
 - **Token-efficient** — pre-computed resources and SQL-level filtering mean only relevant data crosses the wire. Other servers return full API payloads on every call.
 - **Zero native dependencies** — uses Node.js built-in `node:sqlite`, no compiled extensions. Just `npm install` and go.
-- **149 tests** — fixture-based test suite with no dependency on real financial data; write tools are tested against a mocked API.
+- **165 tests** — fixture-based test suite with no dependency on real financial data; write tools are tested against a mocked API.
 - **Write tools** — update, split, and tag transactions, and manage auto-categorization rules, directly against the live Monarch API. Designed for the "extension/mirror as read-only sensor, agent as sole writer" architecture.
 
 **Trade-off:** This server focuses on transactions (SQL analysis + write operations). For budgets, investments, or cashflow, pair it with an API-passthrough MCP like [robcerda/monarch-mcp-server](https://github.com/robcerda/monarch-mcp-server).
@@ -21,7 +21,7 @@ Most Monarch Money MCP servers are **API passthroughs** — each tool call hits 
 ## Requirements
 
 - Node.js >= 22.0.0 (uses `node:sqlite`)
-- A [Monarch Money](https://www.monarch.com/) account with an auth token
+- A [Monarch Money](https://www.monarch.com/) account with valid session credentials (`cookie` + `csrfToken`, or a legacy auth token)
 
 ## Quick Start
 
@@ -34,8 +34,9 @@ npm install
 # 2. Initialize data directory
 node src/bin/cli.js init
 
-# 3. Set your auth token
-export MONARCH_TOKEN=<your-token>
+# 3. Set your auth credentials (or populate ~/.monarch-token)
+export MONARCH_COOKIE="sessionid=...; csrftoken=..."
+# (or legacy: export MONARCH_TOKEN=<your-token>)
 
 # 4. Fetch your transactions
 node src/bin/cli.js refresh
@@ -44,14 +45,18 @@ node src/bin/cli.js refresh
 node src/bin/cli.js serve
 ```
 
-## Getting Your Auth Token
+## Getting Your Auth Credentials
 
-You need a Monarch Money auth token. Options:
+You need Monarch Money auth credentials (either the current cookie+CSRF session or a legacy token). Options:
 
-1. **Environment variable:** `export MONARCH_TOKEN=<token>`
-2. **Token file:** Create `~/.monarch-token` with contents: `{"token": "<token>"}`
+1. **Token file (`~/.monarch-token`):**
+   - Current session format: `{"authType": "cookie", "cookie": "<cookie-header>", "csrfToken": "<csrf>"}`
+   - Legacy token format: `{"token": "<token>"}`
+2. **Environment variables:**
+   - `export MONARCH_COOKIE="<cookie-header>"` (includes `csrftoken=...`, or set `MONARCH_CSRF_TOKEN=<csrf>`)
+   - Legacy: `export MONARCH_TOKEN=<token>`
 
-To get a token, log into [app.monarch.com](https://app.monarch.com), open browser DevTools, and find the `Authorization: Token <value>` header on any GraphQL request.
+To inspect your credentials in the browser, log into [app.monarch.com](https://app.monarch.com), open DevTools, and copy the `Cookie` and `x-csrftoken` headers (or legacy `Authorization: Token <value>`) from any GraphQL request.
 
 ## MCP Configuration
 
