@@ -162,19 +162,50 @@ GROUP BY merchant_name ORDER BY total LIMIT 10
 
 ## CLI Commands
 
+The CLI has **zero external dependencies** (it imports `src/operations.js` directly without loading `@modelcontextprotocol/sdk` or `zod`), so every MCP resource and tool runs cleanly from any Node >= 22 environment—including cloud Remote Agents. All read/write commands except `init`, `serve`, and plain `refresh` emit JSON to stdout; command names accept both `kebab-case` and `snake_case` MCP tool names (e.g. `get-budget` or `get_budget`).
+
 ```bash
-monarch-mcp init      # Create ~/.monarch/ data directory
-monarch-mcp refresh   # Fetch recent transactions (3 months)
-monarch-mcp refresh --full  # Fetch all transaction history
-monarch-mcp serve     # Start stdio MCP server
-monarch-mcp --help    # Show help
+# Setup & diagnostics
+monarch-mcp init                                   # Create ~/.monarch/ data directory
+monarch-mcp serve                                  # Start stdio MCP server
+monarch-mcp token-status                           # Redacted auth credential status
+monarch-mcp --help                                 # Show full command reference
+
+# Local SQLite reads (no auth required)
+monarch-mcp schema
+monarch-mcp accounts
+monarch-mcp categories
+monarch-mcp tags
+monarch-mcp query "SELECT * FROM transactions LIMIT 5"   # alias: query-transactions
+
+# Live API reads (auth required)
+monarch-mcp refresh [--full] [--json]              # Fetch 3 months (or all history); alias: refresh-transactions
+monarch-mcp list-rules                             # alias: rules
+monarch-mcp get-budget [start] [end]               # Flags: --start[-month], --end[-month], --json '<obj>'; alias: budget
+monarch-mcp get-recurring [startDate] [endDate]    # Flags: --start[-date], --end[-date], --json '<obj>'; alias: recurring
+
+# Live API writes (auth required; mutate the live Monarch account)
+monarch-mcp update-transaction <id> '{"notes":"..."}'
+monarch-mcp split-transaction <txnId> '[{"amount":-10,"categoryId":"...","merchantName":"..."}]'
+monarch-mcp create-tag "Travel" --color "#00aa88"
+monarch-mcp set-transaction-tags <txnId> '["tag-id"]'    # alias: set-tags
+monarch-mcp create-rule '{"merchantNameCriteria":[...],"setCategoryAction":"..."}'
+monarch-mcp update-rule <id> '{"applyToExistingTransactions":true}'
+monarch-mcp delete-rule <id>
+monarch-mcp set-budget-amount --amount 445 --month 2026-12 --category-id <id> [--apply-to-future]
+monarch-mcp review-recurring-stream --stream-id <id> --status approved [--amount -15.99]
+monarch-mcp mark-stream-not-recurring <streamId>
 ```
+
+Every command also accepts `--json '<object>'` matching the corresponding MCP tool schema.
 
 ## Environment Variables
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `MONARCH_TOKEN` | Auth token (required for refresh and all write tools) | — |
+| `MONARCH_COOKIE` | Session `Cookie` header (including `csrftoken=...`) for refresh and live API commands | — |
+| `MONARCH_CSRF_TOKEN` | Optional CSRF token override when `csrftoken` is not present in `MONARCH_COOKIE` | — |
+| `MONARCH_TOKEN` | Legacy auth token (alternative to `MONARCH_COOKIE` / `~/.monarch-token`) | — |
 | `MONARCH_DATA_DIR` | Data directory path (holds `monarch.db`) | `~/.monarch` |
 
 ## Development

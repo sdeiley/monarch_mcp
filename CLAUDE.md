@@ -5,6 +5,8 @@ Standalone MCP server for Monarch Money personal finance data.
 ## Repository Structure
 
 ```
+.agents/
+  environment.json # Cloud Remote Agents setup (npm ci)
 src/
   config.js        # Data dir + DB path resolution (MONARCH_DATA_DIR env var)
   db.js            # SQLite read-only query layer (node:sqlite DatabaseSync)
@@ -14,12 +16,13 @@ src/
   refresh.js       # Async orchestrator: fetch → import
   api.js           # Monarch GraphQL write client (mutations + live reads)
   mirror.js        # Post-write read-back verification + local-mirror sync (shared row mapping)
-  server.js        # MCP server factory: 4 resources + 12 tools
+  operations.js    # Shared zero-dependency operation handlers used by both server.js and cli.js
+  server.js        # MCP server factory: 4 resources + 15 tools (thin wrapper over operations.js)
   bin/
     stdio.js       # stdio transport entry point
-    cli.js         # CLI: init, refresh, serve
+    cli.js         # Zero-dep CLI: init, serve, token-status + full parity for all MCP resources/tools
 test/
-  *.test.js        # node:test suite (165 tests)
+  *.test.js        # node:test suite (incl. zero-dep operations.test.js and expanded cli.test.js)
   fixtures/
     monarch.db     # Committed 5-row fixture DB
     create-fixture-db.js  # Regenerates the fixture
