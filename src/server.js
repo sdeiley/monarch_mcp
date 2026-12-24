@@ -100,7 +100,8 @@ export function createServer() {
         '- For filtered/aggregated transaction queries → use query_transactions tool with SQL\n' +
         '- To update the local mirror from the live API → use refresh_transactions tool\n\n' +
         'WRITE TOOLS (update_transaction, split_transaction, create_tag, set_transaction_tags, ' +
-        'create_rule, update_rule, delete_rule) mutate the user\'s REAL Monarch account. ' +
+        'create_rule, update_rule, delete_rule, set_budget_amount, review_recurring_stream, ' +
+        'mark_stream_not_recurring) mutate the user\'s REAL Monarch account. ' +
         'Confirm with the user before calling them. The transaction write tools ' +
         '(update_transaction, split_transaction, set_transaction_tags) self-verify: after the ' +
         'mutation they re-fetch the transaction from the live API, confirm the change took ' +
@@ -117,8 +118,10 @@ export function createServer() {
         'RECURRING: get_recurring reads Monarch\'s recurring streams (frequency, expected ' +
         'amount, review status, next forecasted date, category, account) from the live API, ' +
         'optionally with per-occurrence items (late/missed flags, matched transaction id, ' +
-        'expected-vs-actual amountDiff) for a date range — read-only; streams are not ' +
-        'mirrored, the mirror only has the derived per-transaction is_recurring flag. ' +
+        'expected-vs-actual amountDiff) for a date range; review_recurring_stream approves, ' +
+        'dismisses, or corrects a stream and mark_stream_not_recurring removes a stream — ' +
+        'both self-verify. Streams are not mirrored; the mirror only has the derived ' +
+        'per-transaction is_recurring flag. ' +
         'Transaction/category/tag IDs come from the local mirror (query_transactions and ' +
         'monarch:// resources); rule IDs come from list_rules.\n\n' +
         'The transactions table has columns: id, amount, date, merchant_name, plaid_name, ' +

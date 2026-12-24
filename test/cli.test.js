@@ -11,13 +11,13 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CLI = path.join(__dirname, '..', 'src', 'bin', 'cli.js');
 const FIXTURE_DIR = path.join(__dirname, 'fixtures');
 const FIXTURE_DB = path.join(FIXTURE_DIR, 'monarch.db');
-const TEST_DATA_DIR = path.join(__dirname, 'fixtures', 'cli-test-data');
 
 function run(args, env = {}) {
   return execSync(`node ${CLI} ${args}`, {
     encoding: 'utf8',
     env: { ...process.env, ...env },
     timeout: 5000,
+    stdio: ['pipe', 'pipe', 'pipe'],
   }).trim();
 }
 
@@ -35,10 +35,14 @@ function makeIo() {
 }
 
 describe('CLI', () => {
+  let tempDataDir;
+
+  beforeEach(() => {
+    tempDataDir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'monarch-cli-init-')), 'data');
+  });
+
   afterEach(() => {
-    if (fs.existsSync(TEST_DATA_DIR)) {
-      fs.rmSync(TEST_DATA_DIR, { recursive: true, force: true });
-    }
+    fs.rmSync(path.dirname(tempDataDir), { recursive: true, force: true });
   });
 
   it('--help prints usage with available commands', () => {
@@ -51,39 +55,40 @@ describe('CLI', () => {
     assert.ok(output.includes('review-recurring-stream'), 'should list review-recurring-stream command');
   });
 
-  it('unknown command prints help', () => {
-    const output = run('bogus');
-    assert.ok(output.includes('monarch-mcp'), 'should print help for unknown command');
+  it('unknown command writes error to stderr and exits non-zero', () => {
+    assert.throws(
+      () => run('bogus'),
+      (err) => err.status === 1 && /Unknown command "bogus"/.test(err.stderr) && /--help/.test(err.stderr)
+    );
   });
 
   it('init creates data directory', () => {
-    run('init', { MONARCH_DATA_DIR: TEST_DATA_DIR });
-    assert.ok(fs.existsSync(TEST_DATA_DIR), 'data dir should be created');
+    run('init', { MONARCH_DATA_DIR: tempDataDir });
+    assert.ok(fs.existsSync(tempDataDir), 'data dir should be created');
   });
 
   it('init is idempotent', () => {
-    run('init', { MONARCH_DATA_DIR: TEST_DATA_DIR });
-    run('init', { MONARCH_DATA_DIR: TEST_DATA_DIR });
-    assert.ok(fs.existsSync(TEST_DATA_DIR), 'data dir should still exist');
+    run('init', { MONARCH_DATA_DIR: tempDataDir });
+    run('init', { MONARCH_DATA_DIR: tempDataDir });
+    assert.ok(fs.existsSync(tempDataDir), 'data dir should still exist');
   });
 
   it('init prints setup instructions', () => {
-    const output = run('init', { MONARCH_DATA_DIR: TEST_DATA_DIR });
+    const output = run('init', { MONARCH_DATA_DIR: tempDataDir });
     assert.ok(output.includes('MONARCH_TOKEN') || output.includes('token'),
       'should mention token setup');
   });
 
   it('refresh without token prints error', () => {
-    // Ensure no token is available
     assert.throws(
       () => run('refresh', {
-        MONARCH_DATA_DIR: TEST_DATA_DIR,
+        MONARCH_DATA_DIR: tempDataDir,
         MONARCH_TOKEN: '',
         MONARCH_COOKIE: '',
         MONARCH_CSRF_TOKEN: '',
         HOME: '/tmp/nonexistent-home',
       }),
-      /token|error/i
+      (err) => err.status === 1 && /token|error/i.test(err.stderr)
     );
   });
 
@@ -116,52 +121,78 @@ describe('CLI', () => {
     assert.equal(aliasRows[0].n, 5);
   });
 
-  it('token-status redacts raw credentials', () => {
+  it('token-status redacts raw credentials and flags missing CSRF on cookie auth', () => {
     const secret = 'super-secret-token-value-123456';
-    const status = JSON.parse(run('token-status', { MONARCH_TOKEN: secret }));
+    const status = JSON.parse(run('token-status', {
+      MONARCH_TOKEN: secret,
+      MONARCH_COOKIE: '',
+      MONARCH_CSRF_TOKEN: '',
+    }));
     assert.equal(status.authType, 'token');
+    assert.equal(status.valid, true);
     assert.ok(!JSON.stringify(status).includes(secret));
-    assert.ok(status.token.startsWith('super-se'));
+
+    const brokenCookie = JSON.parse(run('token-status', {
+      MONARCH_TOKEN: '',
+      MONARCH_COOKIE: '__proxy_placeholder_without_csrf__',
+      MONARCH_CSRF_TOKEN: '',
+    }));
+    assert.equal(brokenCookie.authType, 'cookie');
+    assert.equal(brokenCookie.valid, false);
+    assert.equal(brokenCookie.csrfPresent, false);
   });
 
-  it('invalid SQL and invalid JSON exit non-zero', () => {
-    assert.throws(() => run('query "DROP TABLE transactions"', { MONARCH_DATA_DIR: FIXTURE_DIR }));
-    assert.throws(() => run('create-rule "not-json"', { MONARCH_TOKEN: 'fake' }));
+  it('invalid SQL and invalid JSON exit non-zero with clear stderr messages', () => {
+    assert.throws(
+      () => run('query "DROP TABLE transactions"', { MONARCH_DATA_DIR: FIXTURE_DIR }),
+      (err) => err.status === 1 && /Only SELECT/i.test(err.stderr)
+    );
+    assert.throws(
+      () => run('create-rule "not-json"', { MONARCH_TOKEN: 'fake' }),
+      (err) => err.status === 1 && /Invalid JSON/i.test(err.stderr)
+    );
   });
 });
 
-describe('CLI live commands (in-process runCli with mocked fetch)', () => {
+describe('CLI live commands and argument validation (in-process runCli with strict mocked fetch)', () => {
   let originalFetch;
-  let originalDataDir;
-  let originalToken;
+  let savedEnv;
   let tmpDir;
 
   beforeEach(() => {
     originalFetch = globalThis.fetch;
-    originalDataDir = process.env.MONARCH_DATA_DIR;
-    originalToken = process.env.MONARCH_TOKEN;
+    savedEnv = {
+      MONARCH_DATA_DIR: process.env.MONARCH_DATA_DIR,
+      MONARCH_TOKEN: process.env.MONARCH_TOKEN,
+      MONARCH_COOKIE: process.env.MONARCH_COOKIE,
+      MONARCH_CSRF_TOKEN: process.env.MONARCH_CSRF_TOKEN,
+    };
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'monarch-cli-live-'));
     fs.copyFileSync(FIXTURE_DB, path.join(tmpDir, 'monarch.db'));
     process.env.MONARCH_DATA_DIR = tmpDir;
     process.env.MONARCH_TOKEN = 'fake-cli-token';
+    delete process.env.MONARCH_COOKIE;
+    delete process.env.MONARCH_CSRF_TOKEN;
   });
 
   afterEach(() => {
     globalThis.fetch = originalFetch;
-    if (originalDataDir === undefined) delete process.env.MONARCH_DATA_DIR;
-    else process.env.MONARCH_DATA_DIR = originalDataDir;
-    if (originalToken === undefined) delete process.env.MONARCH_TOKEN;
-    else process.env.MONARCH_TOKEN = originalToken;
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  function mockFetch(...payloads) {
+  function mockFetchStrict(...payloads) {
     let i = 0;
     const calls = [];
     globalThis.fetch = (url, opts) => {
-      calls.push({ url, body: JSON.parse(opts.body) });
-      const data = payloads[Math.min(i, payloads.length - 1)];
-      i++;
+      if (i >= payloads.length) {
+        throw new Error(`Unexpected fetch #${i + 1} (only ${payloads.length} queued)`);
+      }
+      calls.push({ url, opts, body: JSON.parse(opts.body) });
+      const data = payloads[i++];
       return Promise.resolve({
         ok: true,
         status: 200,
@@ -196,19 +227,49 @@ describe('CLI live commands (in-process runCli with mocked fetch)', () => {
     };
   }
 
-  it('refresh --json outputs JSON and sends progress to stderr', async () => {
-    mockFetch({ allTransactions: { totalCount: 1, results: [makeTxn({ id: 'txn-777' })] } });
+  it('refresh supports plain output, --json, --mode, refresh_transactions --json payload, and fresh dataDir', async () => {
+    const freshDir = path.join(tmpDir, 'brand-new', 'dir');
+    process.env.MONARCH_DATA_DIR = freshDir;
+
+    const calls = mockFetchStrict(
+      { allTransactions: { totalCount: 1, results: [makeTxn({ id: 'txn-777' })] } },
+      { allTransactions: { totalCount: 1, results: [makeTxn({ id: 'txn-778' })] } },
+      { allTransactions: { totalCount: 1, results: [makeTxn({ id: 'txn-779' })] } },
+    );
+
+    const cap1 = makeIo();
+    assert.equal(await runCli(['refresh'], cap1.io), 0);
+    assert.match(cap1.stdout, /Database updated with 1 recent transactions/);
+    assert.ok(fs.existsSync(path.join(freshDir, 'monarch.db')));
+
+    const cap2 = makeIo();
+    assert.equal(await runCli(['refresh', '--mode', 'full', '--json'], cap2.io), 0);
+    const parsed2 = JSON.parse(cap2.stdout);
+    assert.equal(parsed2.success, true);
+    assert.equal(parsed2.imported, 1);
+    assert.ok(cap2.stderr.includes('Fetching ALL'));
+
+    const cap3 = makeIo();
+    assert.equal(await runCli(['refresh_transactions', '--json', '{"mode":"full"}'], cap3.io), 0);
+    assert.equal(JSON.parse(cap3.stdout).imported, 1);
+    assert.equal(calls.length, 3);
+  });
+
+  it('supports MONARCH_COOKIE + MONARCH_CSRF_TOKEN env auth in CLI commands', async () => {
+    delete process.env.MONARCH_TOKEN;
+    process.env.MONARCH_COOKIE = '__proxy_cookie_placeholder__';
+    process.env.MONARCH_CSRF_TOKEN = '__proxy_csrf_placeholder__';
+
+    const calls = mockFetchStrict({ transactionRules: [{ id: 'r1' }] });
     const cap = makeIo();
-    const code = await runCli(['refresh', '--json'], cap.io);
-    assert.equal(code, 0);
-    const parsed = JSON.parse(cap.stdout);
-    assert.equal(parsed.success, true);
-    assert.equal(parsed.imported, 1);
-    assert.ok(cap.stderr.includes('Fetching'));
+    assert.equal(await runCli(['list-rules', '--json', '{}'], cap.io), 0);
+    assert.equal(JSON.parse(cap.stdout)[0].id, 'r1');
+    assert.equal(calls[0].opts.headers.Cookie, '__proxy_cookie_placeholder__');
+    assert.equal(calls[0].opts.headers['x-csrftoken'], '__proxy_csrf_placeholder__');
   });
 
   it('list-rules, get-budget, and get-recurring support aliases and flags', async () => {
-    mockFetch(
+    const calls = mockFetchStrict(
       { transactionRules: [{ id: 'r1' }] },
       { budgetSystem: 'fixed_and_flex', budgetStatus: {}, categoryGroups: [], budgetData: { totalsByMonth: [], monthlyAmountsByCategory: [], monthlyAmountsByCategoryGroup: [] }, goalsV2: [] },
       { recurringTransactionStreams: [{ stream: { id: 's1', name: 'Netflix', amount: -15.99, frequency: 'monthly', reviewStatus: 'approved' } }] },
@@ -227,6 +288,7 @@ describe('CLI live commands (in-process runCli with mocked fetch)', () => {
     const recCap = makeIo();
     assert.equal(await runCli(['get_recurring', '2026-12-01', '2026-12-31'], recCap.io), 0);
     assert.equal(JSON.parse(recCap.stdout).streams[0].streamId, 's1');
+    assert.equal(calls.length, 5);
   });
 
   it('update-transaction, split-transaction, create-tag, and set-transaction-tags work', async () => {
@@ -240,7 +302,7 @@ describe('CLI live commands (in-process runCli with mocked fetch)', () => {
     });
     const tagged = makeTxn({ tags: [{ id: 'tag-1', name: 'Tracked', color: '#112233', order: 0 }] });
 
-    mockFetch(
+    const calls = mockFetchStrict(
       { updateTransaction: { transaction: updated, errors: null } },
       { getTransaction: updated },
       { getTransaction: makeTxn() },
@@ -273,6 +335,7 @@ describe('CLI live commands (in-process runCli with mocked fetch)', () => {
     const stCap = makeIo();
     assert.equal(await runCli(['set-tags', 'txn-002', '["tag-1"]'], stCap.io), 0);
     assert.equal(JSON.parse(stCap.stdout).verification.verified, true);
+    assert.equal(calls.length, 9);
   });
 
   it('create-rule, update-rule, and delete-rule work', async () => {
@@ -281,7 +344,7 @@ describe('CLI live commands (in-process runCli with mocked fetch)', () => {
       merchantNameCriteria: [{ operator: 'eq', value: 'Netflix' }],
       setCategoryAction: { id: 'cat-002', name: 'Subscriptions' },
     };
-    mockFetch(
+    const calls = mockFetchStrict(
       { createTransactionRuleV2: { errors: null } },
       { transactionRules: [existingRule] },
       { updateTransactionRuleV2: { errors: null } },
@@ -303,11 +366,12 @@ describe('CLI live commands (in-process runCli with mocked fetch)', () => {
     const dCap = makeIo();
     assert.equal(await runCli(['delete_rule', 'rule-42'], dCap.io), 0);
     assert.equal(JSON.parse(dCap.stdout).deleted, true);
+    assert.equal(calls.length, 4);
   });
 
-  it('set-budget-amount, review-recurring-stream (negative --amount), and mark-stream-not-recurring work', async () => {
-    const calls = mockFetch(
-      { updateOrCreateFlexBudgetItem: { budgetItem: { id: 'flex-1', plannedAmount: 4500 }, errors: null } },
+  it('set-budget-amount, review-recurring-stream (negative --amount & --flag=val), and mark-stream-not-recurring work', async () => {
+    const calls = mockFetchStrict(
+      { updateOrCreateFlexBudgetItem: { budgetItem: { id: 'flex-1', plannedCashFlowAmount: 4500, month: '2026-12-01' } } },
       {
         budgetData: {
           monthlyAmountsForFlexExpense: {
@@ -315,16 +379,17 @@ describe('CLI live commands (in-process runCli with mocked fetch)', () => {
           },
         },
       },
-      { reviewRecurringStream: { stream: { id: 's1', reviewStatus: 'approved', amount: -15.99 }, errors: null } },
+      { reviewRecurringStream: { stream: { id: 's1', name: 'Netflix', reviewStatus: 'approved', frequency: 'monthly', isActive: false, baseDate: '2026-12-01', dayOfTheMonth: '1' }, errors: null } },
       { markStreamAsNotRecurring: { success: true, errors: null } },
       { recurringTransactionStreams: [] },
     );
 
     const bCap = makeIo();
     assert.equal(await runCli([
-      'set-budget-amount', '--amount', '4500', '--month', '2026-12', '--flex', '--apply-to-future',
+      'set-budget-amount', '--amount=4500', '--month=2026-12', '--flex=true', '--apply-to-future=false',
     ], bCap.io), 0);
     assert.equal(JSON.parse(bCap.stdout).verification.verified, true);
+    assert.equal(calls[0].body.variables.input.applyToFuture, false);
 
     const rCap = makeIo();
     assert.equal(await runCli([
@@ -335,14 +400,61 @@ describe('CLI live commands (in-process runCli with mocked fetch)', () => {
       '--frequency', 'monthly',
       '--base-date', '2026-12-01',
       '--day-of-month', '1',
-      '--active', 'true',
+      '--active', 'false',
     ], rCap.io), 0);
     assert.equal(JSON.parse(rCap.stdout).verification.verified, true);
     assert.equal(calls[2].body.variables.input.amount, -15.99);
-    assert.equal(calls[2].body.variables.input.isActive, true);
+    assert.equal(calls[2].body.variables.input.isActive, false);
 
     const mCap = makeIo();
     assert.equal(await runCli(['mark_stream_not_recurring', 's1'], mCap.io), 0);
     assert.equal(JSON.parse(mCap.stdout).verification.verified, true);
+    assert.equal(calls.length, 5);
+  });
+
+  it('rejects flag/JSON conflicts, extra positionals, mismatched IDs, single-dash flags, and missing flag values without calling fetch', async () => {
+    const calls = mockFetchStrict(); // zero API calls allowed!
+
+    const errorCases = [
+      // --json mixed with other flags
+      [['set-budget-amount', '--json', '{"amount":500,"month":"2026-12","categoryId":"c1"}', '--apply-to-future'], /Cannot combine --json/],
+      [['set-budget-amount', '{"amount":500,"month":"2026-12","categoryId":"c1"}', '--apply-to-future'], /Cannot combine positional JSON/],
+      [['review-recurring-stream', '--json', '{"streamId":"s1","reviewStatus":"approved"}', '--amount', '-10'], /Cannot combine --json/],
+      [['review-recurring-stream', 's1', '{"reviewStatus":"approved"}', '--amount', '-10'], /Cannot combine positional JSON/],
+      [['create-tag', '--json', '{"name":"Travel"}', '--color', '#fff'], /Cannot combine --json/],
+      [['get-budget', '--json', '{"startMonth":"2026-01"}', '--end', '2026-03'], /Cannot combine --json/],
+      [['refresh', '--json', '{"mode":"full"}', '--full'], /Cannot combine --json/],
+      // Conflicting positional ID vs JSON id/streamId
+      [['update-transaction', 'txn-A', '{"id":"txn-B","notes":"x"}'], /Conflicting id/],
+      [['update-rule', 'rule-A', '{"id":"rule-B","setCategoryAction":"c1"}'], /Conflicting id/],
+      [['review-recurring-stream', 's-A', '{"streamId":"s-B","reviewStatus":"ignored"}'], /Conflicting streamId/],
+      // Extra positional args & unexpected flags on zero-arg commands
+      [['delete-rule', 'r1', 'r2'], /Usage:/],
+      [['mark-stream-not-recurring', 's1', 's2'], /Usage:/],
+      [['review-recurring-stream', 'a', 'b', 'c'], /Usage:/],
+      [['create-tag', 'Travel', '#111', '--color', '#222'], /not both/],
+      [['get-budget', '--start', '2026-01', '2026-02'], /Cannot combine positional/],
+      [['get-budget', '--start', '2026-01', '--start-month', '2026-02'], /Conflicting flags/],
+      [['list-rules', '--bogus'], /Unknown flag/],
+      [['accounts', '--bogus'], /Unknown flag/],
+      [['schema', 'extra'], /Unexpected argument/],
+      // Missing value before another known flag, and unknown single-dash flags
+      [['create-tag', '--color', '--json', '{"name":"X"}'], /Missing value for --color/],
+      [['create-tag', '-x'], /Unknown flag: -x/],
+      [['delete-rule', '-x'], /Unknown flag: -x/],
+    ];
+
+    for (const [argv, pattern] of errorCases) {
+      const cap = makeIo();
+      const code = await runCli(argv, cap.io);
+      assert.equal(code, 1, `expected exit 1 for ${argv.join(' ')}`);
+      assert.match(cap.stderr, pattern, `unexpected stderr for ${argv.join(' ')}: ${cap.stderr}`);
+    }
+
+    // Subcommand -h prints help and exits 0 without touching the API
+    const helpCap = makeIo();
+    assert.equal(await runCli(['delete-rule', '-h'], helpCap.io), 0);
+    assert.ok(helpCap.stdout.includes('monarch-mcp'));
+    assert.equal(calls.length, 0);
   });
 });

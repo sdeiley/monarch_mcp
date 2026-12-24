@@ -99,7 +99,7 @@ describe('operations (local SQLite)', () => {
   });
 });
 
-describe('operations (live API with mocked fetch)', () => {
+describe('operations (live API with strict mocked fetch)', () => {
   let originalFetch;
   let originalDataDir;
   let tmpDir;
@@ -120,13 +120,16 @@ describe('operations (live API with mocked fetch)', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  function mockFetchSequence(...responses) {
+  function mockFetchStrict(...responses) {
     let idx = 0;
+    calls = [];
     globalThis.fetch = (url, opts) => {
+      if (idx >= responses.length) {
+        throw new Error(`Unexpected fetch #${idx + 1} (only ${responses.length} queued)`);
+      }
       const body = JSON.parse(opts.body);
       calls.push({ url, opts, body });
-      const entry = responses[Math.min(idx, responses.length - 1)];
-      idx++;
+      const entry = responses[idx++];
       if (entry instanceof Error) return Promise.reject(entry);
       return Promise.resolve({
         ok: entry.ok ?? true,
@@ -137,47 +140,78 @@ describe('operations (live API with mocked fetch)', () => {
     };
   }
 
-  it('refreshTransactionsOp validates mode and refreshes temp DB', async () => {
+  it('refreshTransactionsOp validates mode and auto-creates a missing nested dataDir', async () => {
     await assert.rejects(() => refreshTransactionsOp(FAKE_TOKEN, { mode: 'weekly' }), /recent.*full/i);
+    await assert.rejects(() => refreshTransactionsOp(FAKE_TOKEN, { bogus: true }), /Unknown refresh field/i);
 
-    mockFetchSequence({
+    const freshDir = path.join(tmpDir, 'nested', 'fresh-cloud-vm');
+    assert.equal(fs.existsSync(freshDir), false);
+
+    mockFetchStrict({
       allTransactions: {
         totalCount: 1,
         results: [makeTxn({ id: 'txn-900', notes: 'refreshed' })],
       },
     });
-    const res = await refreshTransactionsOp(FAKE_TOKEN, { mode: 'recent' });
+    const res = await refreshTransactionsOp(FAKE_TOKEN, { mode: 'recent', dataDir: freshDir });
+    assert.equal(calls.length, 1);
     assert.equal(res.success, true);
     assert.equal(res.imported, 1);
-    assert.ok(res.message.includes('1'));
+    assert.ok(fs.existsSync(path.join(freshDir, 'monarch.db')));
   });
 
-  it('updateTransactionOp validates inputs, verifies live read-back, and syncs mirror', async () => {
+  it('updateTransactionOp enforces strict validation, verifies read-back, and handles read-back errors', async () => {
+    mockFetchStrict(); // zero calls expected for validation failures
+    await assert.rejects(() => updateTransactionOp(FAKE_TOKEN, null), /JSON object/i);
     await assert.rejects(() => updateTransactionOp(FAKE_TOKEN, { id: '' }), /id/i);
     await assert.rejects(() => updateTransactionOp(FAKE_TOKEN, { id: 'txn-002', date: '01/16/2026' }), /YYYY-MM-DD/);
     await assert.rejects(() => updateTransactionOp(FAKE_TOKEN, { id: 'txn-002' }), /No update fields/);
+    await assert.rejects(() => updateTransactionOp(FAKE_TOKEN, { id: 'txn-002', category: 'cat-1' }), /Unknown update_transaction field/i);
+    await assert.rejects(() => updateTransactionOp(FAKE_TOKEN, { id: 'txn-002', hideFromReports: 'false' }), /boolean/i);
+    await assert.rejects(() => updateTransactionOp(FAKE_TOKEN, { id: 'txn-002', categoryId: null }), /non-empty string/i);
+    await assert.rejects(() => updateTransactionOp(FAKE_TOKEN, { id: 'txn-002', categoryId: '' }), /non-empty string/i);
+    assert.equal(calls.length, 0);
 
-    const updated = makeTxn({ notes: 'Updated note' });
-    mockFetchSequence(
+    // Clearing notes with empty string is allowed
+    const updated = makeTxn({ notes: '' });
+    mockFetchStrict(
       { updateTransaction: { transaction: updated, errors: null } },
       { getTransaction: updated },
     );
-
-    const res = await updateTransactionOp(FAKE_TOKEN, { id: 'txn-002', notes: 'Updated note' });
+    const res = await updateTransactionOp(FAKE_TOKEN, { id: 'txn-002', notes: '' });
+    assert.equal(calls.length, 2);
     assert.equal(res.verification.verified, true);
     assert.equal(res.mirror.synced, true);
     const [row] = queryTransactionsOp("SELECT notes FROM transactions WHERE id = 'txn-002'");
-    assert.equal(row.notes, 'Updated note');
+    assert.equal(row.notes, null);
+
+    // Read-back failure does not throw (mutation already succeeded)
+    mockFetchStrict(
+      { updateTransaction: { transaction: updated, errors: null } },
+      new Error('network blip'),
+    );
+    const failedReadback = await updateTransactionOp(FAKE_TOKEN, { id: 'txn-002', notes: 'retry' });
+    assert.equal(failedReadback.verification.verified, false);
+    assert.match(failedReadback.verification.warning, /read-back failed/i);
+    assert.equal(failedReadback.mirror.synced, false);
   });
 
-  it('splitTransactionOp validates split sum against live parent and syncs splits', async () => {
-    await assert.rejects(
-      () => splitTransactionOp(FAKE_TOKEN, { transactionId: 'txn-002', splits: 'bad' }),
-      /array/i
-    );
+  it('splitTransactionOp validates split objects, strips nothing silently (rejects extra keys), and supports clearing', async () => {
+    mockFetchStrict();
+    await assert.rejects(() => splitTransactionOp(FAKE_TOKEN, { transactionId: 'txn-002', splits: 'bad' }), /array/i);
+    await assert.rejects(() => splitTransactionOp(FAKE_TOKEN, {
+      transactionId: 'txn-002',
+      splits: [{ amount: -15.99, categoryId: 'cat-1', merchantName: 'A', notes: 123 }],
+    }), /notes must be a string/i);
+    await assert.rejects(() => splitTransactionOp(FAKE_TOKEN, {
+      transactionId: 'txn-002',
+      splits: [{ amount: -15.99, categoryId: 'cat-1', merchantName: 'A', extraField: 'boom' }],
+    }), /Unknown splits\[0\] field/i);
+    assert.equal(calls.length, 0);
 
+    // Sum mismatch fails before mutation
     const parent = makeTxn({ id: 'txn-002', amount: -15.99 });
-    mockFetchSequence({ getTransaction: parent });
+    mockFetchStrict({ getTransaction: parent });
     await assert.rejects(
       () => splitTransactionOp(FAKE_TOKEN, {
         transactionId: 'txn-002',
@@ -185,49 +219,65 @@ describe('operations (live API with mocked fetch)', () => {
       }),
       /-10\.00.*-15\.99/
     );
+    assert.equal(calls.length, 1);
 
-    const splitChildren = [
-      { id: 'sp-1', amount: -10, notes: 'a', hideFromReports: false, merchant: { id: 'm1', name: 'A' }, category: { id: 'cat-1', name: 'Cat1', group: { id: 'g1', name: 'G1', type: 'expense' } }, tags: [] },
-      { id: 'sp-2', amount: -5.99, notes: 'b', hideFromReports: false, merchant: { id: 'm2', name: 'B' }, category: { id: 'cat-2', name: 'Cat2', group: { id: 'g1', name: 'G1', type: 'expense' } }, tags: [] },
-    ];
-    const parentAfter = makeTxn({ id: 'txn-002', amount: -15.99, hasSplitTransactions: true, splitTransactions: splitChildren });
-    mockFetchSequence(
-      { getTransaction: parent },
-      { updateTransactionSplit: { transaction: parentAfter, errors: null } },
-      { getTransaction: parentAfter },
+    // Clear splits skips parent fetch
+    const cleared = makeTxn({ id: 'txn-002', amount: -15.99, hasSplitTransactions: false, splitTransactions: [] });
+    mockFetchStrict(
+      { updateTransactionSplit: { transaction: cleared, errors: null } },
+      { getTransaction: cleared },
     );
-    const res = await splitTransactionOp(FAKE_TOKEN, {
-      transactionId: 'txn-002',
-      splits: [
-        { amount: -10, categoryId: 'cat-1', merchantName: 'A', notes: 'a' },
-        { amount: -5.99, categoryId: 'cat-2', merchantName: 'B', notes: 'b' },
-      ],
-    });
-    assert.equal(res.verification.verified, true);
-    assert.equal(res.mirror.synced, true);
+    const clearRes = await splitTransactionOp(FAKE_TOKEN, { transactionId: 'txn-002', splits: [] });
+    assert.equal(calls.length, 2);
+    assert.equal(clearRes.verification.verified, true);
+    assert.equal(clearRes.mirror.synced, true);
   });
 
-  it('createTagOp and setTransactionTagsOp work end-to-end', async () => {
-    mockFetchSequence(
+  it('createTagOp and setTransactionTagsOp validate types and sync mirror', async () => {
+    mockFetchStrict();
+    await assert.rejects(() => createTagOp(FAKE_TOKEN, { name: '' }), /name/i);
+    await assert.rejects(() => createTagOp(FAKE_TOKEN, { name: 'X', color: 123 }), /color/i);
+    await assert.rejects(() => setTransactionTagsOp(FAKE_TOKEN, { transactionId: 'txn-002', tagIds: [123] }), /tagIds\[0\]/i);
+    await assert.rejects(() => setTransactionTagsOp(FAKE_TOKEN, { transactionId: 'txn-002', tagIds: [''] }), /tagIds\[0\]/i);
+    assert.equal(calls.length, 0);
+
+    mockFetchStrict(
       { createTransactionTag: { __typename: 'CreateTransactionTagPayload' } },
       { householdTransactionTags: [{ id: 'tag-9', name: 'Travel', color: '#00ff00', order: 1 }] },
     );
     const tag = await createTagOp(FAKE_TOKEN, { name: 'Travel', color: '#00ff00' });
+    assert.equal(calls.length, 2);
     assert.equal(tag.id, 'tag-9');
 
     const withTag = makeTxn({ tags: [{ id: 'tag-9', name: 'Travel', color: '#00ff00', order: 1 }] });
-    mockFetchSequence(
+    mockFetchStrict(
       { setTransactionTags: { transaction: withTag, errors: null } },
       { getTransaction: withTag },
     );
     const res = await setTransactionTagsOp(FAKE_TOKEN, { transactionId: 'txn-002', tagIds: ['tag-9'] });
+    assert.equal(calls.length, 2);
     assert.equal(res.verification.verified, true);
     assert.equal(res.mirror.synced, true);
   });
 
-  it('rule ops validate create, merge-update (dropping legacy criteria), list, and delete', async () => {
+  it('rule ops validate full schema, reject null/unknown/empty updates, and merge-update cleanly', async () => {
+    mockFetchStrict();
     await assert.rejects(() => createRuleOp(FAKE_TOKEN, { setCategoryAction: 'cat-1' }), /criteria field/i);
     await assert.rejects(() => createRuleOp(FAKE_TOKEN, { merchantNameCriteria: [{ operator: 'eq', value: 'X' }] }), /action field/i);
+    await assert.rejects(() => createRuleOp(FAKE_TOKEN, { merchantNameCriteria: null, setCategoryAction: null }), /array/i);
+    await assert.rejects(() => createRuleOp(FAKE_TOKEN, {
+      merchantNameCriteria: [{ operator: 'regex', value: 'X' }],
+      setCategoryAction: 'cat-1',
+    }), /contains.*eq/i);
+    await assert.rejects(() => createRuleOp(FAKE_TOKEN, {
+      merchantNameCriteria: [{ operator: 'eq', value: 'X' }],
+      setCategoryAction: { id: 'cat-1', name: 'ReadShape' },
+    }), /non-empty string/i);
+    await assert.rejects(() => updateRuleOp(FAKE_TOKEN, { id: 'rule-1' }), /No update fields/i);
+    await assert.rejects(() => updateRuleOp(FAKE_TOKEN, { id: 'rule-1', setCategory: 'cat-1' }), /Unknown update_rule field/i);
+    await assert.rejects(() => updateRuleOp(FAKE_TOKEN, { id: 'rule-1', merchantNameCriteria: null }), /array/i);
+    await assert.rejects(() => deleteRuleOp(FAKE_TOKEN, { id: '' }), /id/i);
+    assert.equal(calls.length, 0);
 
     const legacyRule = {
       id: 'rule-1',
@@ -242,7 +292,7 @@ describe('operations (live API with mocked fetch)', () => {
     assert.equal(writeShape.setMerchantAction, 'Whole Foods');
     assert.deepEqual(writeShape.addTagsAction, ['t-1']);
 
-    mockFetchSequence(
+    mockFetchStrict(
       { transactionRules: [legacyRule] },
       { createTransactionRuleV2: { errors: null } },
       { transactionRules: [legacyRule] },
@@ -270,17 +320,23 @@ describe('operations (live API with mocked fetch)', () => {
     const deleted = await deleteRuleOp(FAKE_TOKEN, { id: 'rule-1' });
     assert.equal(deleted.deleted, true);
     assert.equal(deleted.apiDeletedField, false);
+    assert.equal(calls.length, 5);
   });
 
-  it('budget ops normalize months, shape output, and verify writes', async () => {
+  it('budget ops reject invalid types/nulls/flex:"false" and verify writes accurately', async () => {
     assert.equal(toMonthStart('2026-12'), '2026-12-01');
     assert.equal(toMonthStart('2026-12-19'), '2026-12-01');
     assert.throws(() => toMonthStart('2026'), /YYYY-MM/);
+    assert.throws(() => toMonthStart(['2026-12']), /YYYY-MM/);
 
-    await assert.rejects(
-      () => setBudgetAmountOp(FAKE_TOKEN, { amount: 100, month: '2026-12', categoryId: 'c1', flex: true }),
-      /exactly one/i
-    );
+    mockFetchStrict();
+    await assert.rejects(() => getBudgetOp(FAKE_TOKEN, { startMonth: null }), /Invalid month/i);
+    await assert.rejects(() => setBudgetAmountOp(FAKE_TOKEN, { amount: 500, month: '2026-12', flex: 'false' }), /flex must be a boolean/i);
+    await assert.rejects(() => setBudgetAmountOp(FAKE_TOKEN, { amount: 500, month: '2026-12', categoryId: '' }), /categoryId/i);
+    await assert.rejects(() => setBudgetAmountOp(FAKE_TOKEN, { amount: 500, month: '2026-12', categoryId: null }), /categoryId/i);
+    await assert.rejects(() => setBudgetAmountOp(FAKE_TOKEN, { amount: 500, month: '2026-12', flex: true, applyToFuture: 'false' }), /applyToFuture must be a boolean/i);
+    await assert.rejects(() => setBudgetAmountOp(FAKE_TOKEN, { amount: 100, month: '2026-12', categoryId: 'c1', flex: true }), /exactly one/i);
+    assert.equal(calls.length, 0);
 
     const payload = {
       budgetSystem: 'fixed_and_flex',
@@ -294,29 +350,38 @@ describe('operations (live API with mocked fetch)', () => {
         totalsByMonth: [],
         monthlyAmountsByCategory: [{
           category: { id: 'cat-1' },
-          monthlyAmounts: [{ month: '2026-12-01', plannedCashFlowAmount: 500, actualAmount: 100, remainingAmount: 400 }],
+          monthlyAmounts: [{ month: '2026-12-01', plannedCashFlowAmount: 0, actualAmount: 100, remainingAmount: -100 }],
         }],
         monthlyAmountsByCategoryGroup: [],
         monthlyAmountsForFlexExpense: null,
       },
       goalsV2: [],
     };
-    mockFetchSequence(
+    mockFetchStrict(
       payload,
-      { updateOrCreateBudgetItem: { budgetItem: { id: 'bi-1', plannedAmount: 500 }, errors: null } },
+      { updateOrCreateBudgetItem: { budgetItem: { id: 'bi-1', budgetAmount: 0, startDate: '2026-12-01', timeframe: 'month' } } },
       payload,
     );
 
     const budget = await getBudgetOp(FAKE_TOKEN, { startMonth: '2026-12' });
     assert.equal(budget.categories[0].name, 'Groceries');
 
-    const setRes = await setBudgetAmountOp(FAKE_TOKEN, { amount: 500, month: '2026-12', categoryId: 'cat-1' });
+    // amount: 0 is valid
+    const setRes = await setBudgetAmountOp(FAKE_TOKEN, { amount: 0, month: '2026-12', categoryId: 'cat-1' });
     assert.equal(setRes.verification.verified, true);
+    assert.equal(calls.length, 3);
   });
 
-  it('recurring ops validate inputs and verify review/removal', async () => {
+  it('recurring ops reject malformed types/nulls and verify review/removal', async () => {
+    mockFetchStrict();
     await assert.rejects(() => getRecurringOp(FAKE_TOKEN, { startDate: '2026-12-01' }), /both startDate and endDate/i);
+    await assert.rejects(() => getRecurringOp(FAKE_TOKEN, { startDate: null, endDate: null }), /YYYY-MM-DD/);
     await assert.rejects(() => reviewRecurringStreamOp(FAKE_TOKEN, { streamId: 's1', reviewStatus: 'nope' }), /approved.*ignored/i);
+    await assert.rejects(() => reviewRecurringStreamOp(FAKE_TOKEN, { streamId: 's1', reviewStatus: 'approved', dayOfTheMonth: 15 }), /dayOfTheMonth must be a string/i);
+    await assert.rejects(() => reviewRecurringStreamOp(FAKE_TOKEN, { streamId: 's1', reviewStatus: 'approved', isActive: 'false' }), /isActive must be a boolean/i);
+    await assert.rejects(() => reviewRecurringStreamOp(FAKE_TOKEN, { streamId: 's1', reviewStatus: 'approved', amount: '-10' }), /amount must be a finite number/i);
+    await assert.rejects(() => markStreamNotRecurringOp(FAKE_TOKEN, { streamId: '' }), /streamId/i);
+    assert.equal(calls.length, 0);
 
     const stream = {
       id: 's1', name: 'Netflix', merchant: { id: 'm1', name: 'Netflix' },
@@ -324,11 +389,11 @@ describe('operations (live API with mocked fetch)', () => {
       isApproximate: false, reviewStatus: 'approved', baseDate: '2026-01-16',
       dayOfTheMonth: '16', isActive: true,
     };
-    mockFetchSequence(
+    mockFetchStrict(
       { recurringTransactionStreams: [{ stream }] },
       { recurringTransactionStreams: [{ stream, nextForecastedTransaction: null, category: null, account: null }] },
       { aggregatedRecurringItems: { groups: [{ groupBy: { status: 'upcoming' }, results: [] }], aggregatedSummary: { total: 0 } } },
-      { reviewRecurringStream: { stream, errors: null } },
+      { reviewRecurringStream: { stream: { id: 's1', name: 'Netflix', reviewStatus: 'approved', frequency: 'monthly', isActive: true, baseDate: '2026-01-16', dayOfTheMonth: '16' }, errors: null } },
       { markStreamAsNotRecurring: { success: false, errors: null } },
       { markStreamAsNotRecurring: { success: true, errors: null } },
       { recurringTransactionStreams: [] },
@@ -348,5 +413,6 @@ describe('operations (live API with mocked fetch)', () => {
 
     const removed = await markStreamNotRecurringOp(FAKE_TOKEN, { streamId: 's1' });
     assert.equal(removed.verification.verified, true);
+    assert.equal(calls.length, 7);
   });
 });

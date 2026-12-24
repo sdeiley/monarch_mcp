@@ -101,8 +101,34 @@ describe('token module', () => {
       }));
       const status = token.tokenStatus(FIXTURE_TOKEN_PATH);
       assert.equal(status.authType, 'cookie');
+      assert.equal(status.valid, true);
+      assert.equal(status.csrfPresent, true);
       assert.equal(status.token, 'cookie (csrf csrf1234...)');
       assert.ok(!status.token.includes('secret999'));
+    });
+
+    it('reports valid:false and csrfPresent:false when MONARCH_COOKIE lacks csrftoken', () => {
+      savedEnv = process.env.MONARCH_TOKEN;
+      delete process.env.MONARCH_TOKEN;
+      process.env.MONARCH_COOKIE = '__proxy_placeholder__';
+      const status = token.tokenStatus(FIXTURE_TOKEN_PATH);
+      assert.equal(status.authType, 'cookie');
+      assert.equal(status.valid, false);
+      assert.equal(status.csrfPresent, false);
+    });
+
+    it('sanitizes malformed credential file JSON without leaking raw contents', () => {
+      savedEnv = process.env.MONARCH_TOKEN;
+      delete process.env.MONARCH_TOKEN;
+      fs.writeFileSync(FIXTURE_TOKEN_PATH, '{"cookie":"sessionid=TOP_SECRET_LEAK_XYZ"');
+      assert.throws(
+        () => token.loadToken(FIXTURE_TOKEN_PATH),
+        (err) => /Invalid JSON in credential file/.test(err.message) && !err.message.includes('TOP_SECRET_LEAK_XYZ')
+      );
+      assert.throws(
+        () => token.tokenStatus(FIXTURE_TOKEN_PATH),
+        (err) => /Invalid JSON in credential file/.test(err.message) && !err.message.includes('TOP_SECRET_LEAK_XYZ')
+      );
     });
   });
 

@@ -24,7 +24,7 @@ export function queryDb(sql, dbPath) {
     throw new Error('Only SELECT, WITH (CTE), and PRAGMA queries are allowed.');
   }
 
-  const db = new DatabaseSync(p);
+  const db = new DatabaseSync(p, { readOnly: true });
   try {
     return db.prepare(sql).all();
   } finally {
@@ -67,7 +67,7 @@ export function getSchema(dbPath) {
   account_name    TEXT              -- e.g. "Checking (...1234)"
   tags            TEXT              -- Comma-separated tag names (or NULL)`;
 
-  const db = new DatabaseSync(p);
+  const db = new DatabaseSync(p, { readOnly: true });
   let metadata;
   try {
     metadata = db.prepare('SELECT * FROM metadata').all();
@@ -99,7 +99,7 @@ export function getStats(dbPath) {
     ['accounts', 'SELECT account_name, COUNT(*) AS n FROM transactions GROUP BY account_name ORDER BY n DESC'],
   ];
 
-  const db = new DatabaseSync(p);
+  const db = new DatabaseSync(p, { readOnly: true });
   const stats = {};
   try {
     for (const [label, sql] of statQueries) {

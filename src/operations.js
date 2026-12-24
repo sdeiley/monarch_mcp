@@ -2,8 +2,8 @@
  * Shared Monarch Money operations (zero external dependencies).
  *
  * Used by both the MCP server (src/server.js) and the CLI (src/bin/cli.js)
- * so both surfaces share identical validation, fetch-merge-write logic,
- * read-back verification, and local-mirror syncing without pulling in
+ * so both surfaces share identical runtime validation, fetch-merge-write
+ * logic, read-back verification, and local-mirror syncing without pulling in
  * @modelcontextprotocol/sdk or zod when running the CLI standalone.
  */
 
@@ -18,10 +18,75 @@ import {
 } from './mirror.js';
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const CRITERIA_OPERATORS = new Set(['contains', 'eq']);
+const AMOUNT_OPERATORS = new Set(['eq', 'gt', 'lt', 'between']);
+const REVIEW_STATUS_ACTIONS = new Set(['reviewed', 'needs_review']);
+const SPLIT_AMOUNT_TYPES = new Set(['PERCENTAGE', 'ABSOLUTE']);
+
+// ─── Runtime validation helpers ─────────────────────────────────────────
+
+function assertPlainObject(value, label = 'input') {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`${label} must be a JSON object.`);
+  }
+}
+
+function assertKnownKeys(obj, allowedKeys, label = 'input') {
+  const allowed = new Set(allowedKeys);
+  const unknown = Object.keys(obj).filter(k => !allowed.has(k));
+  if (unknown.length > 0) {
+    throw new Error(`Unknown ${label} field(s): ${unknown.join(', ')}.`);
+  }
+}
 
 function assertNonEmptyString(value, fieldName) {
   if (typeof value !== 'string' || value.trim() === '') {
     throw new Error(`${fieldName} must be a non-empty string.`);
+  }
+}
+
+function assertOptionalString(value, fieldName) {
+  if (value !== undefined && typeof value !== 'string') {
+    throw new Error(`${fieldName} must be a string.`);
+  }
+}
+
+function assertOptionalNonEmptyString(value, fieldName) {
+  if (value !== undefined) {
+    assertNonEmptyString(value, fieldName);
+  }
+}
+
+function assertOptionalBoolean(value, fieldName) {
+  if (value !== undefined && typeof value !== 'boolean') {
+    throw new Error(`${fieldName} must be a boolean.`);
+  }
+}
+
+function assertFiniteNumber(value, fieldName) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new Error(`${fieldName} must be a finite number.`);
+  }
+}
+
+function assertOptionalFiniteNumber(value, fieldName) {
+  if (value !== undefined) {
+    assertFiniteNumber(value, fieldName);
+  }
+}
+
+function assertDateString(value, fieldName, message) {
+  if (typeof value !== 'string' || !DATE_RE.test(value)) {
+    throw new Error(message ?? `${fieldName} must be YYYY-MM-DD`);
+  }
+}
+
+function assertStringArray(value, fieldName) {
+  if (!Array.isArray(value)) {
+    throw new Error(`${fieldName} must be an array of strings.`);
+  }
+  for (let i = 0; i < value.length; i++) {
+    assertNonEmptyString(value[i], `${fieldName}[${i}]`);
   }
 }
 
@@ -74,11 +139,14 @@ export function queryTransactionsOp(sql, dbPath) {
 
 // ─── Refresh operation ──────────────────────────────────────────────────
 
-export async function refreshTransactionsOp(token, { mode = 'recent', onBatch } = {}) {
+export async function refreshTransactionsOp(token, options = {}) {
+  assertPlainObject(options, 'refresh options');
+  assertKnownKeys(options, ['mode', 'onBatch', 'dataDir'], 'refresh');
+  const { mode = 'recent', onBatch, dataDir } = options;
   if (mode !== 'recent' && mode !== 'full') {
     throw new Error(`Invalid refresh mode "${mode}" — use "recent" or "full".`);
   }
-  return refreshDb(token, { mode, onBatch });
+  return refreshDb(token, { mode, onBatch, dataDir });
 }
 
 // ─── Transaction write operations (self-verifying + mirror sync) ────────
@@ -95,9 +163,10 @@ export async function refreshTransactionsOp(token, { mode = 'recent', onBatch } 
  * @param {string} transactionId
  * @param {(live: object) => Array} verify - Returns mismatches for the live txn
  * @param {object} mutationResult - Fallback transaction from the mutation payload
+ * @param {string} [dbPath] - Optional mirror DB path override
  * @returns {Promise<{transaction: object, verification: object, mirror: object}>}
  */
-export async function confirmTransactionWrite(token, transactionId, verify, mutationResult) {
+export async function confirmTransactionWrite(token, transactionId, verify, mutationResult, dbPath) {
   let live;
   try {
     live = await api.getTransaction(token, transactionId);
@@ -137,17 +206,27 @@ export async function confirmTransactionWrite(token, transactionId, verify, muta
           'LIVE state shown in `transaction`. Inform the user before retrying.',
       };
 
-  return { transaction: live, verification, mirror: syncTransactionToMirror(live) };
+  return { transaction: live, verification, mirror: syncTransactionToMirror(live, dbPath) };
 }
 
-export async function updateTransactionOp(
-  token,
-  { id, categoryId, merchantName, notes, date, hideFromReports, needsReview } = {}
-) {
+export async function updateTransactionOp(token, args = {}, dbPath) {
+  assertPlainObject(args, 'update_transaction');
+  assertKnownKeys(
+    args,
+    ['id', 'categoryId', 'merchantName', 'notes', 'date', 'hideFromReports', 'needsReview'],
+    'update_transaction'
+  );
+  const { id, categoryId, merchantName, notes, date, hideFromReports, needsReview } = args;
+
   assertNonEmptyString(id, 'id');
-  if (date !== undefined && (typeof date !== 'string' || !DATE_RE.test(date))) {
-    throw new Error('date must be in YYYY-MM-DD format');
+  assertOptionalNonEmptyString(categoryId, 'categoryId');
+  assertOptionalNonEmptyString(merchantName, 'merchantName');
+  assertOptionalString(notes, 'notes');
+  if (date !== undefined) {
+    assertDateString(date, 'date', 'date must be in YYYY-MM-DD format');
   }
+  assertOptionalBoolean(hideFromReports, 'hideFromReports');
+  assertOptionalBoolean(needsReview, 'needsReview');
 
   const input = { id };
   if (categoryId !== undefined) input.category = categoryId;
@@ -165,40 +244,43 @@ export async function updateTransactionOp(
 
   const mutated = await api.updateTransaction(token, input);
   return confirmTransactionWrite(
-    token, id, live => verifyTransactionUpdate(input, live), mutated
+    token, id, live => verifyTransactionUpdate(input, live), mutated, dbPath
   );
 }
 
-export async function splitTransactionOp(token, { transactionId, splits } = {}) {
+export async function splitTransactionOp(token, args = {}, dbPath) {
+  assertPlainObject(args, 'split_transaction');
+  assertKnownKeys(args, ['transactionId', 'splits'], 'split_transaction');
+  const { transactionId, splits } = args;
+
   assertNonEmptyString(transactionId, 'transactionId');
   if (!Array.isArray(splits)) {
     throw new Error('splits must be an array.');
   }
 
-  if (splits.length > 0) {
-    for (let i = 0; i < splits.length; i++) {
-      const s = splits[i];
-      if (!s || typeof s !== 'object') {
-        throw new Error(`splits[${i}] must be an object.`);
-      }
-      if (typeof s.amount !== 'number' || !Number.isFinite(s.amount)) {
-        throw new Error(`splits[${i}].amount must be a finite number.`);
-      }
-      if (typeof s.categoryId !== 'string' || s.categoryId.trim() === '') {
-        throw new Error(`splits[${i}].categoryId must be a non-empty string.`);
-      }
-      if (typeof s.merchantName !== 'string' || s.merchantName.trim() === '') {
-        throw new Error(`splits[${i}].merchantName must be a non-empty string.`);
-      }
-    }
+  const cleanSplits = splits.map((s, i) => {
+    assertPlainObject(s, `splits[${i}]`);
+    assertKnownKeys(s, ['amount', 'categoryId', 'merchantName', 'notes'], `splits[${i}]`);
+    assertFiniteNumber(s.amount, `splits[${i}].amount`);
+    assertNonEmptyString(s.categoryId, `splits[${i}].categoryId`);
+    assertNonEmptyString(s.merchantName, `splits[${i}].merchantName`);
+    assertOptionalString(s.notes, `splits[${i}].notes`);
+    return {
+      amount: s.amount,
+      categoryId: s.categoryId,
+      merchantName: s.merchantName,
+      ...(s.notes !== undefined ? { notes: s.notes } : {}),
+    };
+  });
 
+  if (cleanSplits.length > 0) {
     // Validate against the live parent amount, not the local mirror.
     const parent = await api.getTransaction(token, transactionId);
     if (!parent) {
       throw new Error(`Transaction ${transactionId} not found`);
     }
     const sumCents = Math.round(
-      splits.reduce((total, s) => total + Math.round(s.amount * 100), 0)
+      cleanSplits.reduce((total, s) => total + Math.round(s.amount * 100), 0)
     );
     const parentCents = Math.round(parent.amount * 100);
     if (sumCents !== parentCents) {
@@ -210,25 +292,30 @@ export async function splitTransactionOp(token, { transactionId, splits } = {}) 
     }
   }
 
-  const mutated = await api.splitTransaction(token, transactionId, splits);
+  const mutated = await api.splitTransaction(token, transactionId, cleanSplits);
   return confirmTransactionWrite(
-    token, transactionId, live => verifyTransactionSplits(splits, live), mutated
+    token, transactionId, live => verifyTransactionSplits(cleanSplits, live), mutated, dbPath
   );
 }
 
-export async function createTagOp(token, { name, color } = {}) {
+export async function createTagOp(token, args = {}) {
+  assertPlainObject(args, 'create_tag');
+  assertKnownKeys(args, ['name', 'color'], 'create_tag');
+  const { name, color } = args;
   assertNonEmptyString(name, 'name');
+  assertOptionalNonEmptyString(color, 'color');
   return api.createTag(token, name, color);
 }
 
-export async function setTransactionTagsOp(token, { transactionId, tagIds } = {}) {
+export async function setTransactionTagsOp(token, args = {}, dbPath) {
+  assertPlainObject(args, 'set_transaction_tags');
+  assertKnownKeys(args, ['transactionId', 'tagIds'], 'set_transaction_tags');
+  const { transactionId, tagIds } = args;
   assertNonEmptyString(transactionId, 'transactionId');
-  if (!Array.isArray(tagIds)) {
-    throw new Error('tagIds must be an array.');
-  }
+  assertStringArray(tagIds, 'tagIds');
   const mutated = await api.setTransactionTags(token, transactionId, tagIds);
   return confirmTransactionWrite(
-    token, transactionId, live => verifyTransactionTags(tagIds, live), mutated
+    token, transactionId, live => verifyTransactionTags(tagIds, live), mutated, dbPath
   );
 }
 
@@ -244,12 +331,152 @@ export const RULE_ACTION_KEYS = [
   'reviewStatusAction', 'setHideFromReportsAction', 'splitTransactionsAction',
 ];
 
-/** Copy only defined rule fields from tool args into a mutation input. */
-export function pickRuleInput(args) {
-  const input = {};
-  for (const key of [...RULE_CRITERIA_KEYS, ...RULE_ACTION_KEYS, 'applyToExistingTransactions']) {
-    if (args[key] !== undefined) input[key] = args[key];
+function validateStringCriteriaList(items, fieldName) {
+  if (!Array.isArray(items)) {
+    throw new Error(`${fieldName} must be an array of { operator, value } objects.`);
   }
+  return items.map((item, i) => {
+    assertPlainObject(item, `${fieldName}[${i}]`);
+    assertKnownKeys(item, ['operator', 'value'], `${fieldName}[${i}]`);
+    if (!CRITERIA_OPERATORS.has(item.operator)) {
+      throw new Error(`${fieldName}[${i}].operator must be "contains" or "eq".`);
+    }
+    if (typeof item.value !== 'string') {
+      throw new Error(`${fieldName}[${i}].value must be a string.`);
+    }
+    return { operator: item.operator, value: item.value };
+  });
+}
+
+function validateAmountCriteria(criteria) {
+  assertPlainObject(criteria, 'amountCriteria');
+  assertKnownKeys(criteria, ['operator', 'isExpense', 'value', 'valueRange'], 'amountCriteria');
+  if (!AMOUNT_OPERATORS.has(criteria.operator)) {
+    throw new Error('amountCriteria.operator must be one of: eq, gt, lt, between.');
+  }
+  if (typeof criteria.isExpense !== 'boolean') {
+    throw new Error('amountCriteria.isExpense must be a boolean.');
+  }
+  if (criteria.value !== undefined && criteria.value !== null) {
+    assertFiniteNumber(criteria.value, 'amountCriteria.value');
+  }
+  let valueRange;
+  if (criteria.valueRange !== undefined) {
+    if (criteria.valueRange === null) {
+      valueRange = null;
+    } else {
+      assertPlainObject(criteria.valueRange, 'amountCriteria.valueRange');
+      assertKnownKeys(criteria.valueRange, ['lower', 'upper'], 'amountCriteria.valueRange');
+      assertFiniteNumber(criteria.valueRange.lower, 'amountCriteria.valueRange.lower');
+      assertFiniteNumber(criteria.valueRange.upper, 'amountCriteria.valueRange.upper');
+      valueRange = { lower: criteria.valueRange.lower, upper: criteria.valueRange.upper };
+    }
+  }
+  const out = { operator: criteria.operator, isExpense: criteria.isExpense };
+  if (criteria.value !== undefined) out.value = criteria.value;
+  if (criteria.valueRange !== undefined) out.valueRange = valueRange;
+  return out;
+}
+
+function validateSplitTransactionsAction(action) {
+  assertPlainObject(action, 'splitTransactionsAction');
+  assertKnownKeys(action, ['amountType', 'splitsInfo'], 'splitTransactionsAction');
+  if (!SPLIT_AMOUNT_TYPES.has(action.amountType)) {
+    throw new Error('splitTransactionsAction.amountType must be "PERCENTAGE" or "ABSOLUTE".');
+  }
+  if (!Array.isArray(action.splitsInfo)) {
+    throw new Error('splitTransactionsAction.splitsInfo must be an array.');
+  }
+  const splitsInfo = action.splitsInfo.map((s, i) => {
+    const label = `splitTransactionsAction.splitsInfo[${i}]`;
+    assertPlainObject(s, label);
+    assertKnownKeys(s, ['merchantName', 'categoryId', 'amount', 'tags', 'hideFromReports', 'reviewStatus'], label);
+    assertNonEmptyString(s.merchantName, `${label}.merchantName`);
+    assertNonEmptyString(s.categoryId, `${label}.categoryId`);
+    assertFiniteNumber(s.amount, `${label}.amount`);
+    if (s.tags !== undefined && s.tags !== null) {
+      assertStringArray(s.tags, `${label}.tags`);
+    }
+    assertOptionalBoolean(s.hideFromReports, `${label}.hideFromReports`);
+    if (s.reviewStatus !== undefined && s.reviewStatus !== null && typeof s.reviewStatus !== 'string') {
+      throw new Error(`${label}.reviewStatus must be a string or null.`);
+    }
+    const clean = {
+      merchantName: s.merchantName,
+      categoryId: s.categoryId,
+      amount: s.amount,
+    };
+    if (s.tags !== undefined) clean.tags = s.tags;
+    if (s.hideFromReports !== undefined) clean.hideFromReports = s.hideFromReports;
+    if (s.reviewStatus !== undefined) clean.reviewStatus = s.reviewStatus;
+    return clean;
+  });
+  return { amountType: action.amountType, splitsInfo };
+}
+
+/**
+ * Validate and extract defined rule fields into a clean mutation input.
+ * Mirrors `ruleFieldsSchema` in src/server.js so CLI and MCP enforce the same
+ * runtime contract.
+ */
+export function pickRuleInput(args, { allowId = false } = {}) {
+  assertPlainObject(args, allowId ? 'update_rule' : 'create_rule');
+  const allowed = [
+    ...RULE_CRITERIA_KEYS,
+    ...RULE_ACTION_KEYS,
+    'applyToExistingTransactions',
+    ...(allowId ? ['id'] : []),
+  ];
+  assertKnownKeys(args, allowed, allowId ? 'update_rule' : 'create_rule');
+
+  const input = {};
+  if (args.merchantNameCriteria !== undefined) {
+    input.merchantNameCriteria = validateStringCriteriaList(args.merchantNameCriteria, 'merchantNameCriteria');
+  }
+  if (args.originalStatementCriteria !== undefined) {
+    input.originalStatementCriteria = validateStringCriteriaList(args.originalStatementCriteria, 'originalStatementCriteria');
+  }
+  if (args.amountCriteria !== undefined) {
+    input.amountCriteria = validateAmountCriteria(args.amountCriteria);
+  }
+  if (args.categoryIds !== undefined) {
+    assertStringArray(args.categoryIds, 'categoryIds');
+    input.categoryIds = [...args.categoryIds];
+  }
+  if (args.accountIds !== undefined) {
+    assertStringArray(args.accountIds, 'accountIds');
+    input.accountIds = [...args.accountIds];
+  }
+  if (args.setCategoryAction !== undefined) {
+    assertNonEmptyString(args.setCategoryAction, 'setCategoryAction');
+    input.setCategoryAction = args.setCategoryAction;
+  }
+  if (args.setMerchantAction !== undefined) {
+    assertNonEmptyString(args.setMerchantAction, 'setMerchantAction');
+    input.setMerchantAction = args.setMerchantAction;
+  }
+  if (args.addTagsAction !== undefined) {
+    assertStringArray(args.addTagsAction, 'addTagsAction');
+    input.addTagsAction = [...args.addTagsAction];
+  }
+  if (args.reviewStatusAction !== undefined) {
+    if (!REVIEW_STATUS_ACTIONS.has(args.reviewStatusAction)) {
+      throw new Error('reviewStatusAction must be "reviewed" or "needs_review".');
+    }
+    input.reviewStatusAction = args.reviewStatusAction;
+  }
+  if (args.setHideFromReportsAction !== undefined) {
+    assertOptionalBoolean(args.setHideFromReportsAction, 'setHideFromReportsAction');
+    input.setHideFromReportsAction = args.setHideFromReportsAction;
+  }
+  if (args.splitTransactionsAction !== undefined) {
+    input.splitTransactionsAction = validateSplitTransactionsAction(args.splitTransactionsAction);
+  }
+  if (args.applyToExistingTransactions !== undefined) {
+    assertOptionalBoolean(args.applyToExistingTransactions, 'applyToExistingTransactions');
+    input.applyToExistingTransactions = args.applyToExistingTransactions;
+  }
+
   return input;
 }
 
@@ -307,7 +534,7 @@ export async function listRulesOp(token) {
 }
 
 export async function createRuleOp(token, args = {}) {
-  const input = pickRuleInput(args);
+  const input = pickRuleInput(args, { allowId: false });
   if (!RULE_CRITERIA_KEYS.some(k => input[k] !== undefined)) {
     throw new Error(
       'At least one criteria field is required: merchantNameCriteria, originalStatementCriteria, amountCriteria, categoryIds, or accountIds.'
@@ -322,7 +549,14 @@ export async function createRuleOp(token, args = {}) {
 }
 
 export async function updateRuleOp(token, args = {}) {
+  const overrides = pickRuleInput(args, { allowId: true });
   assertNonEmptyString(args.id, 'id');
+  if (Object.keys(overrides).length === 0) {
+    throw new Error(
+      'No update fields provided. Supply at least one rule criteria, action, or applyToExistingTransactions field.'
+    );
+  }
+
   // Fetch-merge-write: the update mutation silently no-ops on partial
   // input, so merge the caller's fields over the rule's current state
   // and always send the complete rule.
@@ -335,7 +569,6 @@ export async function updateRuleOp(token, args = {}) {
   }
 
   const base = ruleToWriteInput(current);
-  const overrides = pickRuleInput(args);
   // New-style merchant/statement criteria supersede the legacy
   // representation — keeping both would AND the two criteria sets.
   if (overrides.merchantNameCriteria !== undefined ||
@@ -349,15 +582,20 @@ export async function updateRuleOp(token, args = {}) {
   return { ...result, input };
 }
 
-export async function deleteRuleOp(token, { id } = {}) {
-  assertNonEmptyString(id, 'id');
-  return api.deleteRule(token, id);
+export async function deleteRuleOp(token, args = {}) {
+  assertPlainObject(args, 'delete_rule');
+  assertKnownKeys(args, ['id'], 'delete_rule');
+  assertNonEmptyString(args.id, 'id');
+  return api.deleteRule(token, args.id);
 }
 
 // ─── Budget operations (live API; no mirror table for budgets) ──────────
 
 /** Normalize "YYYY-MM" or "YYYY-MM-DD" to the first of the month. */
 export function toMonthStart(value) {
+  if (typeof value !== 'string') {
+    throw new Error(`Invalid month "${value}" — use YYYY-MM or YYYY-MM-DD.`);
+  }
   const m = /^(\d{4})-(\d{2})(?:-\d{2})?$/.exec(value);
   if (!m) throw new Error(`Invalid month "${value}" — use YYYY-MM or YYYY-MM-DD.`);
   return `${m[1]}-${m[2]}-01`;
@@ -439,31 +677,46 @@ export function shapeBudget(data) {
   };
 }
 
-export async function getBudgetOp(token, { startMonth, endMonth } = {}) {
-  const start = toMonthStart(startMonth ?? new Date().toISOString().slice(0, 10));
-  const end = toMonthStart(endMonth ?? start);
+export async function getBudgetOp(token, args = {}) {
+  assertPlainObject(args, 'get_budget');
+  assertKnownKeys(args, ['startMonth', 'endMonth'], 'get_budget');
+  const { startMonth, endMonth } = args;
+  const start = toMonthStart(startMonth !== undefined ? startMonth : new Date().toISOString().slice(0, 10));
+  const end = toMonthStart(endMonth !== undefined ? endMonth : start);
   const data = await api.getBudgetData(token, start, end);
   return shapeBudget(data);
 }
 
-export async function setBudgetAmountOp(
-  token,
-  { amount, month, categoryId, categoryGroupId, flex, applyToFuture = false } = {}
-) {
-  if (typeof amount !== 'number' || !Number.isFinite(amount)) {
-    throw new Error('amount must be a finite number.');
-  }
-  assertNonEmptyString(month, 'month');
+export async function setBudgetAmountOp(token, args = {}) {
+  assertPlainObject(args, 'set_budget_amount');
+  assertKnownKeys(
+    args,
+    ['amount', 'month', 'categoryId', 'categoryGroupId', 'flex', 'applyToFuture'],
+    'set_budget_amount'
+  );
+  const { amount, month, categoryId, categoryGroupId, flex, applyToFuture = false } = args;
 
-  const targets = [categoryId, categoryGroupId, flex ? 'flex' : undefined]
-    .filter(t => t !== undefined);
-  if (targets.length !== 1) {
+  assertFiniteNumber(amount, 'amount');
+  assertNonEmptyString(month, 'month');
+  assertOptionalNonEmptyString(categoryId, 'categoryId');
+  assertOptionalNonEmptyString(categoryGroupId, 'categoryGroupId');
+  assertOptionalBoolean(flex, 'flex');
+  if (typeof applyToFuture !== 'boolean') {
+    throw new Error('applyToFuture must be a boolean.');
+  }
+
+  const targetCount = [
+    categoryId !== undefined,
+    categoryGroupId !== undefined,
+    flex === true,
+  ].filter(Boolean).length;
+  if (targetCount !== 1) {
     throw new Error('Provide exactly one of: categoryId, categoryGroupId, or flex: true.');
   }
   const startDate = toMonthStart(month);
 
   let budgetItem;
-  if (flex) {
+  if (flex === true) {
     budgetItem = await api.updateFlexBudgetItem(token, {
       startDate, amount, applyToFuture,
     });
@@ -483,15 +736,15 @@ export async function setBudgetAmountOp(
   try {
     const data = await api.getBudgetData(token, startDate, startDate);
     let live;
-    if (flex) {
+    if (flex === true) {
       live = data.budgetData?.monthlyAmountsForFlexExpense?.monthlyAmounts
         ?.find(m => m.month === startDate);
     } else {
-      const rows = categoryId
+      const rows = categoryId !== undefined
         ? data.budgetData?.monthlyAmountsByCategory
         : data.budgetData?.monthlyAmountsByCategoryGroup;
       const row = (rows ?? []).find(r =>
-        (categoryId ? r.category?.id === categoryId : r.categoryGroup?.id === categoryGroupId));
+        (categoryId !== undefined ? r.category?.id === categoryId : r.categoryGroup?.id === categoryGroupId));
       live = row?.monthlyAmounts?.find(m => m.month === startDate);
     }
     const livePlanned = live?.plannedCashFlowAmount;
@@ -577,17 +830,19 @@ export function shapeRecurringItems(agg) {
   return { items, summary: agg.aggregatedSummary ?? null };
 }
 
-export async function getRecurringOp(token, { startDate, endDate } = {}) {
-  if ((startDate == null) !== (endDate == null)) {
+export async function getRecurringOp(token, args = {}) {
+  assertPlainObject(args, 'get_recurring');
+  assertKnownKeys(args, ['startDate', 'endDate'], 'get_recurring');
+  const { startDate, endDate } = args;
+
+  const hasStart = startDate !== undefined;
+  const hasEnd = endDate !== undefined;
+  if (hasStart !== hasEnd) {
     throw new Error('Provide both startDate and endDate, or neither.');
   }
-  if (startDate != null) {
-    if (typeof startDate !== 'string' || !DATE_RE.test(startDate)) {
-      throw new Error('startDate must be YYYY-MM-DD');
-    }
-    if (typeof endDate !== 'string' || !DATE_RE.test(endDate)) {
-      throw new Error('endDate must be YYYY-MM-DD');
-    }
+  if (hasStart) {
+    assertDateString(startDate, 'startDate', 'startDate must be YYYY-MM-DD');
+    assertDateString(endDate, 'endDate', 'endDate must be YYYY-MM-DD');
   }
 
   const [metaRows, overviewRows] = await Promise.all([
@@ -595,7 +850,7 @@ export async function getRecurringOp(token, { startDate, endDate } = {}) {
     api.getRecurringStreamsOverview(token),
   ]);
   const result = { streams: shapeRecurringStreams(metaRows, overviewRows) };
-  if (startDate != null) {
+  if (hasStart) {
     Object.assign(result, shapeRecurringItems(
       await api.getRecurringItems(token, startDate, endDate)
     ));
@@ -603,17 +858,26 @@ export async function getRecurringOp(token, { startDate, endDate } = {}) {
   return result;
 }
 
-export async function reviewRecurringStreamOp(
-  token,
-  { streamId, reviewStatus, amount, frequency, baseDate, dayOfTheMonth, isActive } = {}
-) {
+export async function reviewRecurringStreamOp(token, args = {}) {
+  assertPlainObject(args, 'review_recurring_stream');
+  assertKnownKeys(
+    args,
+    ['streamId', 'reviewStatus', 'amount', 'frequency', 'baseDate', 'dayOfTheMonth', 'isActive'],
+    'review_recurring_stream'
+  );
+  const { streamId, reviewStatus, amount, frequency, baseDate, dayOfTheMonth, isActive } = args;
+
   assertNonEmptyString(streamId, 'streamId');
   if (reviewStatus !== 'approved' && reviewStatus !== 'ignored') {
     throw new Error('reviewStatus must be "approved" or "ignored".');
   }
-  if (baseDate !== undefined && (typeof baseDate !== 'string' || !DATE_RE.test(baseDate))) {
-    throw new Error('baseDate must be YYYY-MM-DD');
+  assertOptionalFiniteNumber(amount, 'amount');
+  assertOptionalNonEmptyString(frequency, 'frequency');
+  if (baseDate !== undefined) {
+    assertDateString(baseDate, 'baseDate', 'baseDate must be YYYY-MM-DD');
   }
+  assertOptionalString(dayOfTheMonth, 'dayOfTheMonth');
+  assertOptionalBoolean(isActive, 'isActive');
 
   const input = { streamId, reviewStatus };
   if (amount !== undefined) input.amount = amount;
@@ -634,7 +898,10 @@ export async function reviewRecurringStreamOp(
   return { stream, verification };
 }
 
-export async function markStreamNotRecurringOp(token, { streamId } = {}) {
+export async function markStreamNotRecurringOp(token, args = {}) {
+  assertPlainObject(args, 'mark_stream_not_recurring');
+  assertKnownKeys(args, ['streamId'], 'mark_stream_not_recurring');
+  const { streamId } = args;
   assertNonEmptyString(streamId, 'streamId');
   const result = await api.markStreamAsNotRecurring(token, streamId);
 

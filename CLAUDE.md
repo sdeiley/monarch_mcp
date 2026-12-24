@@ -38,14 +38,14 @@ test/
 ## Running Tests
 
 ```bash
-npm test                          # All 165 tests
+npm test                          # Full fixture-based node:test suite
 node --test test/db.test.js       # Single file
 ```
 
 ## Key Design Decisions
 
-- **Configurable data dir:** `MONARCH_DATA_DIR` env var or `~/.monarch` default. Every DB function accepts optional `dbPath` override for testability.
-- **Credentials at `~/.monarch-token`:** JSON file supporting Monarch's current cookie+CSRF session (`{ "authType": "cookie", "cookie": "...", "csrfToken": "..." }`) as well as legacy `{ "token": "..." }`. `MONARCH_TOKEN` / `MONARCH_COOKIE` (+ optional `MONARCH_CSRF_TOKEN`) env vars take priority.
+- **Configurable data dir:** `MONARCH_DATA_DIR` env var or `~/.monarch` default (`refreshDb` / `importTransactions` auto-create missing directories). Every DB function accepts optional `dbPath` override for testability.
+- **Credentials at `~/.monarch-token`:** JSON file supporting Monarch's current cookie+CSRF session (`{ "authType": "cookie", "cookie": "...", "csrfToken": "..." }`) as well as legacy `{ "token": "..." }`. `MONARCH_TOKEN` / `MONARCH_COOKIE` (+ `MONARCH_CSRF_TOKEN`) env vars take priority; in cloud Remote Agents using proxy-injected Network Secrets (`http_secret`) scoped to `api.monarch.com`, both `MONARCH_COOKIE` and `MONARCH_CSRF_TOKEN` must be set because `csrftoken` cannot be extracted from a proxy placeholder (set `NODE_USE_ENV_PROXY=1` if routing through `HTTP_PROXY`/`HTTPS_PROXY`).
 - **`fetchTransactions` returns data, not files.** The caller (refresh.js) decides where to persist.
 - **`refreshDb` is async** — no `execSync`, direct function calls.
 - **Fixture DB committed.** 5 deterministic rows spanning 3 accounts, 3 category types, tags, and splits. Tests never touch real financial data.
@@ -61,10 +61,11 @@ node --test test/db.test.js       # Single file
 
 Read:
 
-- `query_transactions(sql)` — Read-only SQL (SELECT/WITH only)
+- `query_transactions(sql)` — Read-only SQL (SELECT/WITH/PRAGMA only; SQLite opened `{ readOnly: true }`)
 - `refresh_transactions(mode)` — `recent` (3 months) or `full` (all history)
 - `list_rules()` — All TransactionRuleV2 rules (live API read)
 - `get_budget(startMonth?, endMonth?)` — Budget for a month range (live API read): planned/actual/remaining per category + group, flex totals, month totals, goal contributions; category/group names resolved
+- `get_recurring(startDate?, endDate?)` — Recurring streams (frequency, expected amount, review status, active flag, next forecasted date, category, account) + optional per-occurrence items with late/missed flags and amountDiff (live API read)
 
 Write (mutate the LIVE Monarch account; agents must confirm with the user first):
 
@@ -74,6 +75,8 @@ Write (mutate the LIVE Monarch account; agents must confirm with the user first)
 - `set_transaction_tags(transactionId, tagIds)` — replaces the full tag set
 - `create_rule(...)` / `update_rule(id, ...)` / `delete_rule(id)` — TransactionRuleV2 CRUD
 - `set_budget_amount(amount, month, categoryId|categoryGroupId|flex, applyToFuture?)` — set a planned monthly budget amount
+- `review_recurring_stream(streamId, reviewStatus, ...)` — approve/ignore a recurring stream, optionally correcting amount, frequency, baseDate, dayOfTheMonth, or isActive
+- `mark_stream_not_recurring(streamId)` — remove a stream from Monarch's recurring list (self-verifies stream is gone)
 
 Transaction write tools self-verify (`src/mirror.js`): after the mutation they re-fetch the
 transaction via `getTransaction`, verify the requested changes took effect, and upsert the live

@@ -2,7 +2,7 @@
 
 MCP server for querying and managing [Monarch Money](https://www.monarch.com/) personal finance data.
 
-Provides read-only SQL access to your transactions via a local SQLite mirror, a refresh tool to sync from the Monarch API, and write tools to update, split, tag, and rule-manage transactions in your live Monarch account. Works with Claude Code, Claude Desktop, and any MCP-compatible client.
+Provides read-only SQL access to your transactions via a local SQLite mirror, a refresh tool to sync from the Monarch API, and read/write tools for transactions, splits, tags, rules, monthly budgets, and recurring streams in your live Monarch account. Works with Claude Code, Claude Desktop, Antigravity, and any MCP-compatible client—or standalone via the zero-dependency CLI.
 
 ## What Makes This Different
 
@@ -12,11 +12,11 @@ Most Monarch Money MCP servers are **API passthroughs** — each tool call hits 
 - **Arbitrary SQL** — instead of fixed-parameter tools like `get_transactions(start_date, end_date, limit)`, you get `query_transactions(sql)` and can write any SELECT query: JOINs, CTEs, window functions, aggregations. The AI writes the query it needs, not the query a tool designer anticipated.
 - **MCP Resources** — the only Monarch MCP that exposes schema, accounts, categories, and tags as MCP resources. This gives AI clients the metadata they need to write good queries without burning tool calls.
 - **Token-efficient** — pre-computed resources and SQL-level filtering mean only relevant data crosses the wire. Other servers return full API payloads on every call.
-- **Zero native dependencies** — uses Node.js built-in `node:sqlite`, no compiled extensions. Just `npm install` and go.
-- **165 tests** — fixture-based test suite with no dependency on real financial data; write tools are tested against a mocked API.
-- **Write tools** — update, split, and tag transactions, and manage auto-categorization rules, directly against the live Monarch API. Designed for the "extension/mirror as read-only sensor, agent as sole writer" architecture.
+- **Zero native dependencies** — uses Node.js built-in `node:sqlite`, no compiled extensions. Just `npm install` and go (and the CLI runs with zero external dependencies at all).
+- **Fixture-based test suite** — tested with `node:test` against a committed 5-row fixture DB and mocked GraphQL API, with no dependency on real financial data.
+- **Self-verifying write tools** — update, split, and tag transactions, manage auto-categorization rules, update monthly budgets, and review/remove recurring streams directly against the live Monarch API. Designed for the "extension/mirror as read-only sensor, agent as sole writer" architecture.
 
-**Trade-off:** This server focuses on transactions (SQL analysis + write operations). For budgets, investments, or cashflow, pair it with an API-passthrough MCP like [robcerda/monarch-mcp-server](https://github.com/robcerda/monarch-mcp-server).
+**Trade-off:** This server focuses on transactions, rules, budgets, and recurring streams. For investments or cashflow projections, pair it with an API-passthrough MCP like [robcerda/monarch-mcp-server](https://github.com/robcerda/monarch-mcp-server).
 
 ## Requirements
 
@@ -179,8 +179,9 @@ monarch-mcp tags
 monarch-mcp query "SELECT * FROM transactions LIMIT 5"   # alias: query-transactions
 
 # Live API reads (auth required)
-monarch-mcp refresh [--full] [--json]              # Fetch 3 months (or all history); alias: refresh-transactions
-monarch-mcp list-rules                             # alias: rules
+monarch-mcp refresh [--full | --mode <recent|full>] [--json ['{"mode":"..."}']]
+                                                   # Plain text unless --json; alias refresh-transactions always outputs JSON
+monarch-mcp list-rules [--json '{}']               # alias: rules
 monarch-mcp get-budget [start] [end]               # Flags: --start[-month], --end[-month], --json '<obj>'; alias: budget
 monarch-mcp get-recurring [startDate] [endDate]    # Flags: --start[-date], --end[-date], --json '<obj>'; alias: recurring
 
@@ -197,16 +198,19 @@ monarch-mcp review-recurring-stream --stream-id <id> --status approved [--amount
 monarch-mcp mark-stream-not-recurring <streamId>
 ```
 
-Every command also accepts `--json '<object>'` matching the corresponding MCP tool schema.
+Every MCP tool command (`query`, `refresh`/`refresh-transactions`, `list-rules`, `get-budget`, `get-recurring`, and all write commands) accepts `--json '<object>'` matching the corresponding MCP tool schema (do not mix `--json '<object>'` with other flags or positional arguments).
 
 ## Environment Variables
 
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `MONARCH_COOKIE` | Session `Cookie` header (including `csrftoken=...`) for refresh and live API commands | — |
-| `MONARCH_CSRF_TOKEN` | Optional CSRF token override when `csrftoken` is not present in `MONARCH_COOKIE` | — |
+| `MONARCH_CSRF_TOKEN` | CSRF token override (required when `csrftoken` cannot be extracted from `MONARCH_COOKIE`, e.g., proxy-swapped cloud Network Secrets) | — |
 | `MONARCH_TOKEN` | Legacy auth token (alternative to `MONARCH_COOKIE` / `~/.monarch-token`) | — |
-| `MONARCH_DATA_DIR` | Data directory path (holds `monarch.db`) | `~/.monarch` |
+| `MONARCH_DATA_DIR` | Data directory path (holds `monarch.db`; created automatically by `refresh`) | `~/.monarch` |
+| `NODE_USE_ENV_PROXY` | Set to `1` if outbound Node 22 `fetch()` requests must route through `HTTP_PROXY` / `HTTPS_PROXY` | — |
+
+**Cloud Remote Agents note:** When storing cookie auth as proxy-injected Network Secrets (`http_secret`) scoped to `api.monarch.com`, configure **both** `MONARCH_COOKIE` and `MONARCH_CSRF_TOKEN` — the VM sees an opaque placeholder in `MONARCH_COOKIE` rather than the raw `csrftoken=...` pair. Run `monarch-mcp token-status` to verify `"valid": true` and `"csrfPresent": true`.
 
 ## Development
 
