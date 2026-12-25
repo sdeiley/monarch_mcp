@@ -2,7 +2,6 @@
 
 /**
  * Monarch MCP Server — stdio transport entry point.
- * Used by Claude Code CLI via MCP configuration.
  */
 
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
