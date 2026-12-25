@@ -41,7 +41,7 @@ const TRANSACTION_FIELDS = `
  * @returns {Promise<object>} The `data` field of the GraphQL response
  */
 export async function graphqlRequest(token, query, variables = {}, operationName) {
-  const payload = { query, variables };
+  const payload = { query, variables: variables ?? {} };
   if (typeof operationName === 'string' && operationName.trim() !== '') {
     payload.operationName = operationName.trim();
   }
@@ -62,12 +62,12 @@ export async function graphqlRequest(token, query, variables = {}, operationName
 
   const json = await resp.json();
 
-  if (json.errors && json.errors.length > 0) {
+  if (json?.errors && json.errors.length > 0) {
     throw new Error(
       `Monarch GraphQL error: ${json.errors.map(e => e.message).join('; ')}`
     );
   }
-  if (!json.data) {
+  if (!json?.data) {
     throw new Error('Monarch GraphQL response missing data field');
   }
 
@@ -185,7 +185,8 @@ export async function getRules(token) {
  * @returns {Promise<{totalCount: number, results: object[]}>}
  */
 export async function previewRule(token, rule, options = {}) {
-  const { offset = 0, limit = 30 } = options ?? {};
+  const offset = options?.offset ?? 0;
+  const limit = options?.limit ?? 30;
   const data = await graphqlRequest(token, `
     query Common_PreviewTransactionRule($rule: TransactionRulePreviewInput!, $offset: Int, $limit: Int) {
       transactionRulePreview(input: $rule) {

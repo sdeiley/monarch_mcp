@@ -247,7 +247,7 @@ function registerTools(server) {
           .describe('Fetch transactions on or after this date (YYYY-MM-DD); cannot combine with mode="full" or months'),
         months: z.number().int().min(1).max(1200).optional()
           .describe('Fetch transactions from the last N months (integer 1..1200); cannot combine with mode="full" or since'),
-      }),
+      }).strict(),
     },
     writeHandler(async (token, args) => {
       return refreshTransactionsOp(token, args);
@@ -540,7 +540,7 @@ function registerWriteTools(server) {
 const ruleCriteriaSchema = z.object({
   operator: z.enum(['contains', 'eq']),
   value: z.string(),
-});
+}).strict();
 
 /** Criteria + action fields shared by preview_rule, create_rule, and update_rule. */
 const ruleBaseFieldsSchema = {
@@ -553,9 +553,9 @@ const ruleBaseFieldsSchema = {
     operator: z.enum(['eq', 'gt', 'lt', 'between']),
     isExpense: z.boolean(),
     value: z.number().nullable().optional(),
-    valueRange: z.object({ lower: z.number(), upper: z.number() }).nullable().optional()
+    valueRange: z.object({ lower: z.number(), upper: z.number() }).strict().nullable().optional()
       .describe('Required when operator is "between"'),
-  }).optional(),
+  }).strict().optional(),
   categoryIds: z.array(z.string()).optional()
     .describe('Only apply to transactions currently in these categories'),
   accountIds: z.array(z.string()).optional()
@@ -577,8 +577,8 @@ const ruleBaseFieldsSchema = {
       tags: z.array(z.string()).nullable().optional(),
       hideFromReports: z.boolean().optional(),
       reviewStatus: z.string().nullable().optional(),
-    })),
-  }).optional(),
+    }).strict()),
+  }).strict().optional(),
 };
 
 /** Full rule fields for create_rule / update_rule (adds retroactive application). */

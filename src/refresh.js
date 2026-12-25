@@ -20,23 +20,24 @@ import { resolveDataDir, resolveDbPath } from './config.js';
  * @returns {Promise<{success: boolean, message: string, imported: number, pruned: number}>}
  */
 export async function refreshDb(token, options = {}) {
-  const { mode = 'recent', dataDir, since, months, onBatch } = options;
+  const { mode = 'recent', dataDir, since, months, onBatch } = options ?? {};
+  const effectiveMode = mode ?? 'recent';
   const dir = dataDir ?? resolveDataDir();
   fs.mkdirSync(dir, { recursive: true });
   const dbPath = resolveDbPath(dir);
 
   const data = await fetchTransactions({
     token,
-    mode,
+    mode: effectiveMode,
     since,
-    months,
+    months: months ?? undefined,
     onBatch,
   });
 
   const result = importTransactions(data, dbPath);
 
   let message;
-  if (mode === 'full') {
+  if (effectiveMode === 'full') {
     message = `Full database rebuilt with ${result.imported} transactions`;
   } else if (since) {
     message = `Database updated with ${result.imported} transactions since ${since}`;

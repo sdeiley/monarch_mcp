@@ -133,7 +133,7 @@ describe('Monarch API write client', () => {
       );
     });
 
-    it('omits operationName when omitted, undefined, null, empty, or whitespace', async () => {
+    it('omits operationName when omitted, undefined, null, empty, whitespace, or non-string', async () => {
       mockFetch({ ok: true });
 
       await api.graphqlRequest(FAKE_TOKEN, '{ a }');
@@ -151,9 +151,12 @@ describe('Monarch API write client', () => {
 
       await api.graphqlRequest(FAKE_TOKEN, '{ a }', {}, '   ');
       assert.equal('operationName' in lastCall().body, false);
+
+      await api.graphqlRequest(FAKE_TOKEN, '{ a }', {}, 123);
+      assert.equal('operationName' in lastCall().body, false);
     });
 
-    it('includes trimmed operationName when non-empty and defaults variables to {}', async () => {
+    it('includes trimmed operationName when non-empty and defaults undefined or null variables to {}', async () => {
       mockFetch({ categories: [] });
 
       await api.graphqlRequest(FAKE_TOKEN, 'query MyQuery { categories { id } }', undefined, '  MyQuery  ');
@@ -161,12 +164,25 @@ describe('Monarch API write client', () => {
       const { body } = lastCall();
       assert.equal(body.operationName, 'MyQuery');
       assert.deepEqual(body.variables, {});
+
+      await api.graphqlRequest(FAKE_TOKEN, '{ categories { id } }', null);
+      assert.deepEqual(lastCall().body.variables, {});
     });
 
-    it('throws when GraphQL response omits the data field', async () => {
+    it('throws when GraphQL response omits the data field or returns JSON null', async () => {
       globalThis.fetch = () => Promise.resolve({
         ok: true,
         json: () => Promise.resolve({ data: null }),
+      });
+
+      await assert.rejects(
+        () => api.graphqlRequest(FAKE_TOKEN, '{ a }'),
+        /Monarch GraphQL response missing data field/
+      );
+
+      globalThis.fetch = () => Promise.resolve({
+        ok: true,
+        json: () => Promise.resolve(null),
       });
 
       await assert.rejects(
@@ -498,11 +514,14 @@ describe('Monarch API write client', () => {
       assert.deepEqual(res, previewPayload);
     });
 
-    it('previewRule handles null options and forwards custom offset and limit', async () => {
+    it('previewRule handles null options, null offset/limit, and forwards custom offset and limit', async () => {
       mockFetch({ transactionRulePreview: { totalCount: 0, results: [] } });
 
       const rule = { merchantNameCriteria: [{ operator: 'eq', value: 'Acme' }] };
       await api.previewRule(FAKE_TOKEN, rule, null);
+      assert.deepEqual(lastCall().body.variables, { rule, offset: 0, limit: 30 });
+
+      await api.previewRule(FAKE_TOKEN, rule, { offset: null, limit: null });
       assert.deepEqual(lastCall().body.variables, { rule, offset: 0, limit: 30 });
 
       await api.previewRule(FAKE_TOKEN, rule, { offset: 30, limit: 10 });

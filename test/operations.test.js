@@ -143,11 +143,11 @@ describe('operations (live API with strict mocked fetch)', () => {
     let idx = 0;
     calls = [];
     globalThis.fetch = (url, opts) => {
+      const body = opts?.body ? JSON.parse(opts.body) : null;
+      calls.push({ url, opts, body });
       if (idx >= responses.length) {
         throw new Error(`Unexpected fetch #${idx + 1} (only ${responses.length} queued)`);
       }
-      const body = JSON.parse(opts.body);
-      calls.push({ url, opts, body });
       const entry = responses[idx++];
       if (entry instanceof Error) return Promise.reject(entry);
       return Promise.resolve({
@@ -264,18 +264,20 @@ describe('operations (live API with strict mocked fetch)', () => {
 
   it('getTransactionOp validates id, trims whitespace, returns live txn, and throws when missing', async () => {
     mockFetchStrict();
-    for (const badArgs of [
-      null,
-      [],
-      'txn-002',
-      {},
-      { id: '' },
-      { id: '   ' },
-      { id: 123 },
-      { id: null },
-      { id: 't1', extra: true },
-    ]) {
-      await assert.rejects(() => getTransactionOp(FAKE_TOKEN, badArgs));
+    const badCases = [
+      [null, /get_transaction must be a JSON object/i],
+      [[], /get_transaction must be a JSON object/i],
+      ['txn-002', /get_transaction must be a JSON object/i],
+      [new Date(), /get_transaction must be a JSON object/i],
+      [{}, /id must be a non-empty string/i],
+      [{ id: '' }, /id must be a non-empty string/i],
+      [{ id: '   ' }, /id must be a non-empty string/i],
+      [{ id: 123 }, /id must be a non-empty string/i],
+      [{ id: null }, /id must be a non-empty string/i],
+      [{ id: 't1', extra: true }, /Unknown get_transaction field/i],
+    ];
+    for (const [badArgs, pattern] of badCases) {
+      await assert.rejects(() => getTransactionOp(FAKE_TOKEN, badArgs), pattern);
     }
     assert.equal(calls.length, 0);
 
@@ -295,29 +297,42 @@ describe('operations (live API with strict mocked fetch)', () => {
 
   it('executeGraphqlOp validates query, variables, operationName, and executes raw GraphQL', async () => {
     mockFetchStrict();
-    for (const badArgs of [
-      null,
-      [],
-      {},
-      { query: '' },
-      { query: '   ' },
-      { query: 123 },
-      { query: '{ x }', variables: null },
-      { query: '{ x }', variables: [] },
-      { query: '{ x }', variables: '{}' },
-      { query: '{ x }', operationName: '' },
-      { query: '{ x }', operationName: '   ' },
-      { query: '{ x }', operationName: 42 },
-      { query: '{ x }', operationName: null },
-      { query: '{ x }', extra: true },
-    ]) {
-      await assert.rejects(() => executeGraphqlOp(FAKE_TOKEN, badArgs));
+    class CustomBox { constructor() { this.a = 1; } }
+    const badCases = [
+      [null, /graphql must be a JSON object/i],
+      [[], /graphql must be a JSON object/i],
+      [new Date(), /graphql must be a JSON object/i],
+      [{}, /query must be a non-empty string/i],
+      [{ query: '' }, /query must be a non-empty string/i],
+      [{ query: '   ' }, /query must be a non-empty string/i],
+      [{ query: 123 }, /query must be a non-empty string/i],
+      [{ query: '{ x }', variables: null }, /variables must be a JSON object/i],
+      [{ query: '{ x }', variables: [] }, /variables must be a JSON object/i],
+      [{ query: '{ x }', variables: '{}' }, /variables must be a JSON object/i],
+      [{ query: '{ x }', variables: new Date() }, /variables must be a JSON object/i],
+      [{ query: '{ x }', variables: /abc/ }, /variables must be a JSON object/i],
+      [{ query: '{ x }', variables: new Map([['a', 1]]) }, /variables must be a JSON object/i],
+      [{ query: '{ x }', variables: new Set([1]) }, /variables must be a JSON object/i],
+      [{ query: '{ x }', variables: new Error('boom') }, /variables must be a JSON object/i],
+      [{ query: '{ x }', variables: new Number(5) }, /variables must be a JSON object/i],
+      [{ query: '{ x }', variables: new String('a') }, /variables must be a JSON object/i],
+      [{ query: '{ x }', variables: new Boolean(true) }, /variables must be a JSON object/i],
+      [{ query: '{ x }', variables: new CustomBox() }, /variables must be a JSON object/i],
+      [{ query: '{ x }', operationName: '' }, /operationName must be a non-empty string/i],
+      [{ query: '{ x }', operationName: '   ' }, /operationName must be a non-empty string/i],
+      [{ query: '{ x }', operationName: 42 }, /operationName must be a non-empty string/i],
+      [{ query: '{ x }', operationName: null }, /operationName must be a non-empty string/i],
+      [{ query: '{ x }', extra: true }, /Unknown graphql field/i],
+    ];
+    for (const [badArgs, pattern] of badCases) {
+      await assert.rejects(() => executeGraphqlOp(FAKE_TOKEN, badArgs), pattern);
     }
     assert.equal(calls.length, 0);
 
     mockFetchStrict(
       { categories: [{ id: 'cat-1' }] },
       { getTransaction: { id: 't1' } },
+      { ok: true },
     );
 
     const res1 = await executeGraphqlOp(FAKE_TOKEN, { query: '{ categories { id } }' });
@@ -336,6 +351,34 @@ describe('operations (live API with strict mocked fetch)', () => {
       variables: { id: 't1' },
       operationName: 'GetTxn',
     });
+
+    const nullProtoVars = Object.assign(Object.create(null), { k: 'v' });
+    const nullProtoArgs = Object.assign(Object.create(null), { query: '{ ok }', variables: nullProtoVars });
+    const res3 = await executeGraphqlOp(FAKE_TOKEN, nullProtoArgs);
+    assert.deepEqual(res3, { ok: true });
+    assert.deepEqual(calls[2].body, { query: '{ ok }', variables: { k: 'v' } });
+  });
+
+  it('rejects non-plain objects in refreshTransactionsOp and previewRuleOp with 0 fetch calls', async () => {
+    mockFetchStrict();
+    class CustomObj { constructor() { this.mode = 'recent'; } }
+    const nonPlain = [
+      new Date(),
+      /abc/,
+      new Map(),
+      new Set(),
+      new Error('err'),
+      new Number(5),
+      new String('a'),
+      new Boolean(true),
+      new CustomObj(),
+    ];
+    for (const val of nonPlain) {
+      await assert.rejects(() => refreshTransactionsOp(FAKE_TOKEN, val), /refresh options must be a JSON object/i);
+      await assert.rejects(() => previewRuleOp(FAKE_TOKEN, val), /preview_rule must be a JSON object/i);
+      await assert.rejects(() => previewRuleOp(FAKE_TOKEN, { amountCriteria: val }), /amountCriteria must be a JSON object/i);
+    }
+    assert.equal(calls.length, 0);
   });
 
   it('updateTransactionOp enforces strict validation, verifies read-back, and handles read-back errors', async () => {

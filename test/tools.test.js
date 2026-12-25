@@ -218,10 +218,11 @@ function setupLiveTestEnv({ withTempDb = false } = {}) {
     let idx = 0;
     calls.length = 0;
     globalThis.fetch = (url, opts) => {
+      const body = opts?.body ? JSON.parse(opts.body) : null;
+      calls.push({ url, opts, body });
       if (idx >= responses.length) {
         throw new Error(`Unexpected fetch #${idx + 1} (only ${responses.length} queued)`);
       }
-      calls.push({ url, opts, body: JSON.parse(opts.body) });
       const entry = responses[idx++];
       if (entry instanceof Error) return Promise.reject(entry);
       return Promise.resolve({
@@ -266,6 +267,7 @@ describe('refresh_transactions tool', () => {
     assert.equal(props.months.maximum, 1200);
     assert.ok(new RegExp(props.since.pattern).test('2026-01-01'));
     assert.ok(!new RegExp(props.since.pattern).test('2026-1-1'));
+    assert.equal(tool.inputSchema.additionalProperties, false);
   });
 
   it('forwards since and months filters to the API and updates temp mirror', async () => {
@@ -317,6 +319,7 @@ describe('refresh_transactions tool', () => {
       [{ months: 0 }, /months|>=1|small/i],
       [{ months: 1.5 }, /months|int/i],
       [{ months: 1201 }, /months|<=1200|1200|big/i],
+      [{ startDate: '2026-01-01' }, /Unrecognized key/i],
     ];
     for (const [badArgs, pattern] of cases) {
       const res = await client.callTool({ name: 'refresh_transactions', arguments: badArgs });
@@ -496,6 +499,24 @@ describe('preview_rule tool', () => {
       [{ merchantNameCriteria: [{ operator: 'eq', value: 'X' }], limit: 101 }, /limit|<=100|big/i],
       [{ merchantNameCriteria: [{ operator: 'eq', value: 'X' }], limit: 2.5 }, /limit|int/i],
       [{ merchantNameCriteria: [{ operator: 'EQUALS', value: 'X' }] }, /contains|eq|operator/i],
+      [{ merchantNameCriteria: [{ operator: 'eq', value: 'Coffee', extra: true }] }, /Unrecognized key/i],
+      [{ amountCriteria: { operator: 'eq', isExpense: true, val: 50 } }, /Unrecognized key/i],
+      [{ amountCriteria: { operator: 'between', isExpense: true, valueRange: { lower: 1, upper: 5, extra: 9 } } }, /Unrecognized key/i],
+      [{
+        merchantNameCriteria: [{ operator: 'eq', value: 'X' }],
+        splitTransactionsAction: {
+          amountType: 'PERCENTAGE',
+          splitsInfo: [{ merchantName: 'A', categoryId: 'c1', amount: 1 }],
+          extra: true,
+        },
+      }, /Unrecognized key/i],
+      [{
+        merchantNameCriteria: [{ operator: 'eq', value: 'X' }],
+        splitTransactionsAction: {
+          amountType: 'PERCENTAGE',
+          splitsInfo: [{ merchantName: 'A', categoryId: 'c1', amount: 1, extra: true }],
+        },
+      }, /Unrecognized key/i],
     ];
     for (const [badArgs, pattern] of cases) {
       const res = await client.callTool({ name: 'preview_rule', arguments: badArgs });

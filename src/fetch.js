@@ -42,14 +42,17 @@ const QUERY = `
  * @param {function} [options.onBatch] - Callback for progress: (batchNum, fetched, total) => void
  * @returns {Promise<{transactions: object[], totalCount: number, fetchedAt: string, mode: string, startDate: string|null}>}
  */
-export async function fetchTransactions({ token, mode = 'recent', months = 3, since, onBatch }) {
+export async function fetchTransactions(options = {}) {
+  const { token, mode = 'recent', months, since, onBatch } = options ?? {};
+  const effectiveMode = mode ?? 'recent';
+  const lookbackMonths = months ?? 3;
   let startDate = null;
-  if (mode !== 'full') {
+  if (effectiveMode !== 'full') {
     if (since) {
       startDate = since;
     } else {
       const d = new Date();
-      d.setMonth(d.getMonth() - months);
+      d.setMonth(d.getMonth() - lookbackMonths);
       startDate = d.toISOString().split('T')[0];
     }
   }
@@ -100,7 +103,7 @@ export async function fetchTransactions({ token, mode = 'recent', months = 3, si
     transactions: allTxns,
     totalCount: allTxns.length,
     fetchedAt: new Date().toISOString(),
-    mode: mode === 'full' ? 'full' : 'partial',
+    mode: effectiveMode === 'full' ? 'full' : 'partial',
     startDate,
   };
 }

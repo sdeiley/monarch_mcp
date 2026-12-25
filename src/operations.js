@@ -30,6 +30,14 @@ function assertPlainObject(value, label = 'input') {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new Error(`${label} must be a JSON object.`);
   }
+  const proto = Object.getPrototypeOf(value);
+  const isPlain =
+    proto === null ||
+    proto === Object.prototype ||
+    (Object.prototype.toString.call(value) === '[object Object]' && Object.getPrototypeOf(proto) === null);
+  if (!isPlain) {
+    throw new Error(`${label} must be a JSON object.`);
+  }
 }
 
 function assertKnownKeys(obj, allowedKeys, label = 'input') {

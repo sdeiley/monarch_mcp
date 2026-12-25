@@ -258,4 +258,86 @@ describe('refreshDb', () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  it('defaults months: null and null options to 3-month recent refresh without TypeError', async () => {
+    const capturedBodies = [];
+    const originalFetch = globalThis.fetch;
+    const savedDataDir = process.env.MONARCH_DATA_DIR;
+    globalThis.fetch = (url, opts) => {
+      capturedBodies.push(JSON.parse(opts.body));
+      return Promise.resolve({
+        ok: true,
+        json: () => Promise.resolve({
+          data: { allTransactions: { totalCount: 0, results: [] } },
+        }),
+      });
+    };
+
+    try {
+      const { refreshDb } = await import('../src/refresh.js');
+
+      const before3 = new Date();
+      before3.setMonth(before3.getMonth() - 3);
+      const before3Str = before3.toISOString().split('T')[0];
+
+      const resNullMonths = await refreshDb('test-token', { dataDir: TEST_DATA_DIR, months: null });
+
+      const after3 = new Date();
+      after3.setMonth(after3.getMonth() - 3);
+      const after3Str = after3.toISOString().split('T')[0];
+
+      const todayStr = new Date().toISOString().split('T')[0];
+      const startDate = capturedBodies[0].variables.filters.startDate;
+      assert.notEqual(startDate, todayStr, 'months: null must not collapse to a 0-month (today-only) lookback');
+      assert.ok(startDate >= before3Str && startDate <= after3Str, `expected ~3-month startDate, got ${startDate}`);
+      assert.equal(resNullMonths.message, 'Database updated with 0 recent transactions');
+
+      process.env.MONARCH_DATA_DIR = TEST_DATA_DIR;
+      const resNullOpts = await refreshDb('test-token', null);
+      assert.equal(resNullOpts.success, true);
+      assert.equal(resNullOpts.message, 'Database updated with 0 recent transactions');
+      const startDate2 = capturedBodies[1].variables.filters.startDate;
+      assert.ok(startDate2 >= before3Str && startDate2 <= after3Str);
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (savedDataDir === undefined) delete process.env.MONARCH_DATA_DIR;
+      else process.env.MONARCH_DATA_DIR = savedDataDir;
+    }
+  });
+
+  it('applies direct-call precedence when mode/since/months are combined', async () => {
+    const capturedBodies = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (url, opts) => {
+      capturedBodies.push(JSON.parse(opts.body));
+      return Promise.resolve({
+        ok: true,
+        json: () => Promise.resolve({
+          data: { allTransactions: { totalCount: 0, results: [] } },
+        }),
+      });
+    };
+
+    try {
+      const { refreshDb } = await import('../src/refresh.js');
+
+      const fullRes = await refreshDb('test-token', {
+        dataDir: TEST_DATA_DIR,
+        mode: 'full',
+        since: '2026-01-01',
+      });
+      assert.deepEqual(capturedBodies[0].variables.filters, {});
+      assert.equal(fullRes.message, 'Full database rebuilt with 0 transactions');
+
+      const sinceRes = await refreshDb('test-token', {
+        dataDir: TEST_DATA_DIR,
+        since: '2026-01-01',
+        months: 6,
+      });
+      assert.deepEqual(capturedBodies[1].variables.filters, { startDate: '2026-01-01' });
+      assert.equal(sinceRes.message, 'Database updated with 0 transactions since 2026-01-01');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });
