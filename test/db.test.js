@@ -90,4 +90,61 @@ describe('db module', () => {
       assert.ok(keys.includes('imported_at'));
     });
   });
+
+  describe('getStats', () => {
+    it('returns all 7 summary sections with deterministic fixture values', () => {
+      const stats = db.getStats(FIXTURE_DB);
+
+      assert.deepEqual(Object.keys(stats).sort(), [
+        'accounts',
+        'byCategoryType',
+        'byYear',
+        'dateRange',
+        'topCategories',
+        'topMerchants',
+        'total',
+      ]);
+
+      assert.equal(stats.total.length, 1);
+      assert.equal(stats.total[0].n, 5);
+
+      assert.equal(stats.dateRange.length, 1);
+      assert.equal(stats.dateRange[0].range, '2026-01-15 to 2026-01-18');
+
+      assert.equal(stats.byCategoryType.length, 3);
+      const byType = Object.fromEntries(
+        stats.byCategoryType.map(r => [r.category_type, { ...r }])
+      );
+      assert.equal(byType.expense.n, 3);
+      assert.equal(byType.expense.total, -80.99);
+      assert.equal(byType.income.n, 1);
+      assert.equal(byType.income.total, 2500);
+      assert.equal(byType.transfer.n, 1);
+      assert.equal(byType.transfer.total, -500);
+
+      assert.equal(stats.topCategories.length, 5);
+      assert.ok(stats.topCategories.some(r => r.category_name === 'Groceries'));
+
+      assert.equal(stats.topMerchants.length, 4);
+      assert.equal(stats.topMerchants[0].merchant_name, 'Whole Foods');
+      assert.equal(stats.topMerchants[0].n, 2);
+      assert.equal(stats.topMerchants[0].total, -65);
+
+      assert.equal(stats.byYear.length, 1);
+      assert.equal(stats.byYear[0].year, '2026');
+      assert.equal(stats.byYear[0].n, 5);
+      assert.equal(stats.byYear[0].spending, -580.99);
+
+      assert.equal(stats.accounts.length, 3);
+      assert.equal(stats.accounts[0].account_name, 'Checking (...1234)');
+      assert.equal(stats.accounts[0].n, 3);
+    });
+
+    it('throws when DB file not found', () => {
+      assert.throws(
+        () => db.getStats('/nonexistent/path/monarch.db'),
+        /Database not found/
+      );
+    });
+  });
 });

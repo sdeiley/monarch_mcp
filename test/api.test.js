@@ -132,6 +132,48 @@ describe('Monarch API write client', () => {
         /Variable \$input got invalid value/
       );
     });
+
+    it('omits operationName when omitted, undefined, null, empty, or whitespace', async () => {
+      mockFetch({ ok: true });
+
+      await api.graphqlRequest(FAKE_TOKEN, '{ a }');
+      assert.equal('operationName' in lastCall().body, false);
+      assert.deepEqual(lastCall().body.variables, {});
+
+      await api.graphqlRequest(FAKE_TOKEN, '{ a }', { x: 1 }, undefined);
+      assert.equal('operationName' in lastCall().body, false);
+
+      await api.graphqlRequest(FAKE_TOKEN, '{ a }', {}, null);
+      assert.equal('operationName' in lastCall().body, false);
+
+      await api.graphqlRequest(FAKE_TOKEN, '{ a }', {}, '');
+      assert.equal('operationName' in lastCall().body, false);
+
+      await api.graphqlRequest(FAKE_TOKEN, '{ a }', {}, '   ');
+      assert.equal('operationName' in lastCall().body, false);
+    });
+
+    it('includes trimmed operationName when non-empty and defaults variables to {}', async () => {
+      mockFetch({ categories: [] });
+
+      await api.graphqlRequest(FAKE_TOKEN, 'query MyQuery { categories { id } }', undefined, '  MyQuery  ');
+
+      const { body } = lastCall();
+      assert.equal(body.operationName, 'MyQuery');
+      assert.deepEqual(body.variables, {});
+    });
+
+    it('throws when GraphQL response omits the data field', async () => {
+      globalThis.fetch = () => Promise.resolve({
+        ok: true,
+        json: () => Promise.resolve({ data: null }),
+      });
+
+      await assert.rejects(
+        () => api.graphqlRequest(FAKE_TOKEN, '{ a }'),
+        /Monarch GraphQL response missing data field/
+      );
+    });
   });
 
   describe('updateTransaction', () => {
@@ -325,19 +367,160 @@ describe('Monarch API write client', () => {
       assert.deepEqual(body.variables, { id: 't1' });
       assert.equal(txn.amount, -15.50);
     });
+
+    it('returns null when API returns null or missing getTransaction', async () => {
+      mockFetch({ getTransaction: null });
+      assert.equal(await api.getTransaction(FAKE_TOKEN, 't-missing'), null);
+
+      mockFetch({});
+      assert.equal(await api.getTransaction(FAKE_TOKEN, 't-missing'), null);
+    });
+  });
+
+  describe('getTags', () => {
+    it('queries householdTransactionTags and returns array', async () => {
+      mockFetch({
+        householdTransactionTags: [
+          { id: 'tag-1', name: 'Travel', color: '#00aa88', order: 0 },
+        ],
+      });
+
+      const tags = await api.getTags(FAKE_TOKEN);
+
+      const { body } = lastCall();
+      assert.match(body.query, /householdTransactionTags\s*\{\s*id name color order\s*\}/);
+      assert.deepEqual(tags, [{ id: 'tag-1', name: 'Travel', color: '#00aa88', order: 0 }]);
+    });
+
+    it('returns empty array when householdTransactionTags is null or missing', async () => {
+      mockFetch({ householdTransactionTags: null });
+      assert.deepEqual(await api.getTags(FAKE_TOKEN), []);
+
+      mockFetch({});
+      assert.deepEqual(await api.getTags(FAKE_TOKEN), []);
+    });
+  });
+
+  describe('getCategories', () => {
+    it('queries categories with group metadata and returns array', async () => {
+      mockFetch({
+        categories: [
+          { id: 'cat-1', name: 'Groceries', group: { id: 'grp-1', name: 'Food & Dining', type: 'expense' } },
+        ],
+      });
+
+      const categories = await api.getCategories(FAKE_TOKEN);
+
+      const { body } = lastCall();
+      assert.match(body.query, /categories\s*\{[\s\S]*id name[\s\S]*group\s*\{\s*id name type\s*\}/);
+      assert.deepEqual(categories, [
+        { id: 'cat-1', name: 'Groceries', group: { id: 'grp-1', name: 'Food & Dining', type: 'expense' } },
+      ]);
+    });
+
+    it('returns empty array when categories is null or missing', async () => {
+      mockFetch({ categories: null });
+      assert.deepEqual(await api.getCategories(FAKE_TOKEN), []);
+
+      mockFetch({});
+      assert.deepEqual(await api.getCategories(FAKE_TOKEN), []);
+    });
   });
 
   describe('rules', () => {
-    it('getRules queries transactionRules', async () => {
+    it('getRules queries transactionRules including accounts and extended action fields', async () => {
       mockFetch({
         transactionRules: [{ id: 'r1', order: 0, merchantNameCriteria: [{ operator: 'contains', value: 'Apple' }] }],
       });
 
       const rules = await api.getRules(FAKE_TOKEN);
 
-      assert.match(lastCall().body.query, /transactionRules/);
+      const query = lastCall().body.query;
+      assert.match(query, /transactionRules/);
+      assert.match(query, /accounts\s*\{\s*id displayName\s*\}/);
+      for (const field of [
+        'sendNotificationAction',
+        'needsReviewByUserAction',
+        'unassignNeedsReviewByUserAction',
+        'linkGoalAction',
+        'linkSavingsGoalAction',
+        'actionSetOwnerIsJoint',
+        'actionSetOwner',
+        'actionSetBusinessEntity',
+      ]) {
+        assert.ok(query.includes(field), `getRules query should select ${field}`);
+      }
       assert.equal(rules.length, 1);
       assert.equal(rules[0].id, 'r1');
+    });
+
+    it('getRules returns empty array when transactionRules is null or missing', async () => {
+      mockFetch({ transactionRules: null });
+      assert.deepEqual(await api.getRules(FAKE_TOKEN), []);
+
+      mockFetch({});
+      assert.deepEqual(await api.getRules(FAKE_TOKEN), []);
+    });
+
+    it('previewRule sends Common_PreviewTransactionRule with default offset 0 and limit 30', async () => {
+      const previewPayload = {
+        totalCount: 2,
+        results: [
+          {
+            newName: null,
+            newSplitTransactions: null,
+            newHideFromReports: null,
+            newCategory: null,
+            newTags: null,
+            transaction: {
+              id: 't1',
+              date: '2026-01-15',
+              amount: -12.5,
+              merchant: { id: 'm1', name: 'Coffee Shop' },
+              category: { id: 'c1', name: 'Coffee Shops', icon: '☕' },
+            },
+          },
+        ],
+      };
+      mockFetch({ transactionRulePreview: previewPayload });
+
+      const rule = { merchantNameCriteria: [{ operator: 'contains', value: 'Coffee' }] };
+      const res = await api.previewRule(FAKE_TOKEN, rule);
+
+      const { body } = lastCall();
+      assert.match(
+        body.query,
+        /query Common_PreviewTransactionRule\(\$rule: TransactionRulePreviewInput!, \$offset: Int, \$limit: Int\)/
+      );
+      assert.match(body.query, /transactionRulePreview\(input: \$rule\)/);
+      assert.match(body.query, /results\(offset: \$offset, limit: \$limit\)/);
+      assert.deepEqual(body.variables, { rule, offset: 0, limit: 30 });
+      assert.deepEqual(res, previewPayload);
+    });
+
+    it('previewRule handles null options and forwards custom offset and limit', async () => {
+      mockFetch({ transactionRulePreview: { totalCount: 0, results: [] } });
+
+      const rule = { merchantNameCriteria: [{ operator: 'eq', value: 'Acme' }] };
+      await api.previewRule(FAKE_TOKEN, rule, null);
+      assert.deepEqual(lastCall().body.variables, { rule, offset: 0, limit: 30 });
+
+      await api.previewRule(FAKE_TOKEN, rule, { offset: 30, limit: 10 });
+      assert.deepEqual(lastCall().body.variables, { rule, offset: 30, limit: 10 });
+    });
+
+    it('previewRule falls back to empty result when transactionRulePreview is null or missing', async () => {
+      mockFetch({ transactionRulePreview: null });
+      assert.deepEqual(
+        await api.previewRule(FAKE_TOKEN, { merchantNameCriteria: [{ operator: 'eq', value: 'X' }] }),
+        { totalCount: 0, results: [] }
+      );
+
+      mockFetch({});
+      assert.deepEqual(
+        await api.previewRule(FAKE_TOKEN, { merchantNameCriteria: [{ operator: 'eq', value: 'X' }] }),
+        { totalCount: 0, results: [] }
+      );
     });
 
     it('createRule sends Common_CreateTransactionRuleMutationV2 with input', async () => {
