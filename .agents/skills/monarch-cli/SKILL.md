@@ -13,7 +13,7 @@ Check credentials (for live API/refresh) and local mirror freshness first:
 
 ```bash
 monarch-mcp token-status   # expect valid: true and csrfPresent: true for cookie auth
-monarch-mcp schema         # inspect transactions schema and metadata.fetchedAt
+monarch-mcp schema         # inspect transactions schema and metadata (fetchedAt entry)
 ```
 
 ## Local SQLite Reads (No Auth Required)
@@ -29,14 +29,14 @@ monarch-mcp tags           # sorted tag names only (no IDs; omits unused tags)
 monarch-mcp query "<SQL>"  # read-only SELECT / WITH / PRAGMA
 ```
 
-**Columns (`transactions`):** `id`, `amount`, `date`, `original_date`, `merchant_name`, `plaid_name`, `category_id`, `category_name`, `category_group`, `category_type`, `account_id`, `account_name`, `notes`, `tags`, `is_split`, `has_splits`, `parent_id`, `pending`, `hide_from_reports`, `needs_review`, `is_recurring`. **Sign:** negative = expense, positive = income/credit.
+**Columns (`transactions`):** `id`, `amount`, `date`, `original_date`, `merchant_id`, `merchant_name`, `plaid_name`, `category_id`, `category_name`, `category_group`, `category_type`, `account_id`, `account_name`, `notes`, `tags`, `is_split`, `has_splits`, `parent_id`, `pending`, `hide_from_reports`, `needs_review`, `is_recurring`. **Sign:** negative = expense, positive = income/credit.
 
 ```sql
 -- Uncategorized transactions
 SELECT date, merchant_name, plaid_name, amount FROM transactions WHERE category_name = 'Uncategorized' ORDER BY date DESC LIMIT 50
 
 -- Monthly spending by category
-SELECT category_name, COUNT(*) AS n, ROUND(SUM(amount), 2) AS total FROM transactions WHERE date BETWEEN '2026-03-01' AND '2026-03-31' AND category_type = 'expense' GROUP BY category_name ORDER BY total
+SELECT category_name, COUNT(*) AS n, ROUND(SUM(amount), 2) AS total FROM transactions WHERE date BETWEEN '2026-03-01' AND '2026-03-31' AND category_type = 'expense' AND has_splits = 0 AND hide_from_reports = 0 GROUP BY category_name ORDER BY total
 
 -- Fuzzy merchant search
 SELECT date, merchant_name, amount, category_name FROM transactions WHERE merchant_name LIKE '%coffee%' ORDER BY date DESC LIMIT 20
@@ -50,7 +50,7 @@ SELECT date, merchant_name, amount, COUNT(*) AS dupes FROM transactions WHERE is
 
 ## Refreshing the Mirror (Auth Required)
 
-Refresh when `metadata.fetchedAt` is stale or recent transactions are missing (`--full`, `--months`, and `--since` are mutually exclusive):
+Refresh when the `fetchedAt` entry in `metadata` is stale or recent transactions are missing (`--full`, `--months`, and `--since` are mutually exclusive):
 
 ```bash
 monarch-mcp refresh                    # last 3 months (default, fast)

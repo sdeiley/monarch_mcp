@@ -304,9 +304,17 @@ describe('.agents/skills/monarch-cli/SKILL.md and public-repo hygiene', () => {
       'MONARCH_COOKIE',
       'MONARCH_CSRF_TOKEN',
       'MONARCH_DATA_DIR',
+      'merchant_id',
+      'has_splits = 0',
+      'hide_from_reports = 0',
     ]) {
       assert.ok(content.includes(token), `SKILL.md should document ${token}`);
     }
+    assert.doesNotMatch(
+      content,
+      /metadata\.fetchedAt/,
+      'SKILL.md must not treat metadata array as an object keyed by fetchedAt'
+    );
   });
 
   it('contains zero long numeric IDs, legacy wrapper scripts, harness-coupled variables, or absolute home paths', () => {
