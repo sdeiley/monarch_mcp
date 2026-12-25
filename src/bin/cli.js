@@ -188,6 +188,10 @@ function mergeIdWithPayload(positionalId, payload, idField) {
  * - Single-dash tokens other than negative numbers (or `-h`) are rejected
  *   unless preceded by `--`, preventing `-h`/`-x` from becoming live IDs/names.
  */
+function isFlagToken(token) {
+  return token.startsWith('--') || (token.startsWith('-') && token.length > 1 && !NEGATIVE_NUMBER_RE.test(token));
+}
+
 function parseArgs(tokens, { valueFlags = [], booleanFlags = [] } = {}) {
   const valueSet = new Set(valueFlags);
   const boolSet = new Set(booleanFlags);
@@ -225,7 +229,7 @@ function parseArgs(tokens, { valueFlags = [], booleanFlags = [] } = {}) {
         throw new Error(`Missing value for ${token}`);
       }
       const next = tokens[i + 1];
-      if (next === '--help' || next === '-h' || valueSet.has(next) || boolSet.has(next)) {
+      if (isFlagToken(next)) {
         throw new Error(`Missing value for ${token}`);
       }
       flags[token] = tokens[++i];
@@ -237,7 +241,7 @@ function parseArgs(tokens, { valueFlags = [], booleanFlags = [] } = {}) {
       continue;
     }
 
-    if (token.startsWith('--') || (token.startsWith('-') && token.length > 1 && !NEGATIVE_NUMBER_RE.test(token))) {
+    if (isFlagToken(token)) {
       throw new Error(`Unknown flag: ${token}`);
     }
 
@@ -300,7 +304,7 @@ function parseRefreshArgs(tokens, forceJsonOutput) {
     if (token === '--json') {
       jsonOutput = true;
       const next = tokens[i + 1];
-      if (next !== undefined && next.trimStart().startsWith('{')) {
+      if (next !== undefined && !next.startsWith('-')) {
         jsonInput = parseJsonObject(tokens[++i], '--json');
       }
       continue;

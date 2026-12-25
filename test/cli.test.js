@@ -438,8 +438,12 @@ describe('CLI live commands and argument validation (in-process runCli with stri
       [['list-rules', '--bogus'], /Unknown flag/],
       [['accounts', '--bogus'], /Unknown flag/],
       [['schema', 'extra'], /Unexpected argument/],
-      // Missing value before another known flag, and unknown single-dash flags
+      // Missing value before another flag, malformed refresh --json payload, and unknown single-dash flags
       [['create-tag', '--color', '--json', '{"name":"X"}'], /Missing value for --color/],
+      [['create-tag', 'Travel', '--color', '--bogus'], /Missing value for --color/],
+      [['create-tag', 'Travel', '--color', '-x'], /Missing value for --color/],
+      [['refresh', '--json', 'not-json'], /Invalid JSON for --json/],
+      [['refresh', '--json', '[]'], /--json must be a JSON object/],
       [['create-tag', '-x'], /Unknown flag: -x/],
       [['delete-rule', '-x'], /Unknown flag: -x/],
     ];
