@@ -2,7 +2,7 @@
 
 MCP server for querying and managing [Monarch Money](https://www.monarch.com/) personal finance data.
 
-Provides read-only SQL access to your transactions via a local SQLite mirror, a refresh tool to sync from the Monarch API, and read/write tools for transactions, splits, tags, rules, monthly budgets, and recurring streams in your live Monarch account. Works with Claude Code, Claude Desktop, Antigravity, and any MCP-compatible client—or standalone via the zero-dependency CLI.
+Provides read-only SQL access to your transactions via a local SQLite mirror, a refresh tool to sync from the Monarch API, and read/write tools for transactions, splits, tags, rules, monthly budgets, and recurring streams in your live Monarch account. Works with any MCP-compatible client—or standalone via the zero-dependency CLI.
 
 ## What Makes This Different
 
@@ -60,7 +60,7 @@ To inspect your credentials in the browser, log into [app.monarch.com](https://a
 
 ## MCP Configuration
 
-Add to your `.mcp.json` (Claude Code, Dispatch):
+Add to your MCP config (e.g., `.mcp.json`):
 
 ```json
 {
@@ -162,7 +162,7 @@ GROUP BY merchant_name ORDER BY total LIMIT 10
 
 ## CLI Commands
 
-The CLI has **zero external dependencies** (it imports `src/operations.js` directly without loading `@modelcontextprotocol/sdk` or `zod`), so every MCP resource and tool runs cleanly from any Node >= 22 environment—including cloud Remote Agents. All read/write commands except `init`, `serve`, and plain `refresh` emit JSON to stdout; command names accept both `kebab-case` and `snake_case` MCP tool names (e.g. `get-budget` or `get_budget`).
+The CLI has **zero external dependencies** (it imports `src/operations.js` directly without loading `@modelcontextprotocol/sdk` or `zod`), so every MCP resource and tool runs cleanly from any Node >= 22 environment—including sandboxed/cloud agent environments. All read/write commands except `init`, `serve`, and plain `refresh` emit JSON to stdout; command names accept both `kebab-case` and `snake_case` MCP tool names (e.g. `get-budget` or `get_budget`).
 
 ```bash
 # Setup & diagnostics
@@ -205,12 +205,12 @@ Every MCP tool command (`query`, `refresh`/`refresh-transactions`, `list-rules`,
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `MONARCH_COOKIE` | Session `Cookie` header (including `csrftoken=...`) for refresh and live API commands | — |
-| `MONARCH_CSRF_TOKEN` | CSRF token override (required when `csrftoken` cannot be extracted from `MONARCH_COOKIE`, e.g., proxy-swapped cloud Network Secrets) | — |
+| `MONARCH_CSRF_TOKEN` | CSRF token override (required when `csrftoken` cannot be extracted from `MONARCH_COOKIE`, e.g., proxy-injected HTTP secrets) | — |
 | `MONARCH_TOKEN` | Legacy auth token (alternative to `MONARCH_COOKIE` / `~/.monarch-token`) | — |
 | `MONARCH_DATA_DIR` | Data directory path (holds `monarch.db`; created automatically by `refresh`) | `~/.monarch` |
 | `NODE_USE_ENV_PROXY` | Set to `1` if outbound Node 22 `fetch()` requests must route through `HTTP_PROXY` / `HTTPS_PROXY` | — |
 
-**Cloud Remote Agents note:** When storing cookie auth as proxy-injected Network Secrets (`http_secret`) scoped to `api.monarch.com`, configure **both** `MONARCH_COOKIE` and `MONARCH_CSRF_TOKEN` — the VM sees an opaque placeholder in `MONARCH_COOKIE` rather than the raw `csrftoken=...` pair. Run `monarch-mcp token-status` to verify `"valid": true` and `"csrfPresent": true`.
+**Cloud / sandboxed environments note:** When storing cookie auth as proxy-injected HTTP secrets scoped to `api.monarch.com`, configure **both** `MONARCH_COOKIE` and `MONARCH_CSRF_TOKEN` — the environment sees an opaque placeholder in `MONARCH_COOKIE` rather than the raw `csrftoken=...` pair. Run `monarch-mcp token-status` to verify `"valid": true` and `"csrfPresent": true`.
 
 ## Development
 

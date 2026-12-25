@@ -6,7 +6,7 @@ Standalone MCP server for Monarch Money personal finance data.
 
 ```
 .agents/
-  environment.json # Cloud Remote Agents setup (npm ci)
+  environment.json # Cloud environment setup (npm ci)
 src/
   config.js        # Data dir + DB path resolution (MONARCH_DATA_DIR env var)
   db.js            # SQLite read-only query layer (node:sqlite DatabaseSync)
@@ -45,7 +45,7 @@ node --test test/db.test.js       # Single file
 ## Key Design Decisions
 
 - **Configurable data dir:** `MONARCH_DATA_DIR` env var or `~/.monarch` default (`refreshDb` / `importTransactions` auto-create missing directories). Every DB function accepts optional `dbPath` override for testability.
-- **Credentials at `~/.monarch-token`:** JSON file supporting Monarch's current cookie+CSRF session (`{ "authType": "cookie", "cookie": "...", "csrfToken": "..." }`) as well as legacy `{ "token": "..." }`. `MONARCH_TOKEN` / `MONARCH_COOKIE` (+ `MONARCH_CSRF_TOKEN`) env vars take priority; in cloud Remote Agents using proxy-injected Network Secrets (`http_secret`) scoped to `api.monarch.com`, both `MONARCH_COOKIE` and `MONARCH_CSRF_TOKEN` must be set because `csrftoken` cannot be extracted from a proxy placeholder (set `NODE_USE_ENV_PROXY=1` if routing through `HTTP_PROXY`/`HTTPS_PROXY`).
+- **Credentials at `~/.monarch-token`:** JSON file supporting Monarch's current cookie+CSRF session (`{ "authType": "cookie", "cookie": "...", "csrfToken": "..." }`) as well as legacy `{ "token": "..." }`. `MONARCH_TOKEN` / `MONARCH_COOKIE` (+ `MONARCH_CSRF_TOKEN`) env vars take priority; in sandboxed/cloud environments using proxy-injected HTTP secrets scoped to `api.monarch.com`, both `MONARCH_COOKIE` and `MONARCH_CSRF_TOKEN` must be set because `csrftoken` cannot be extracted from a proxy placeholder (set `NODE_USE_ENV_PROXY=1` if routing through `HTTP_PROXY`/`HTTPS_PROXY`).
 - **`fetchTransactions` returns data, not files.** The caller (refresh.js) decides where to persist.
 - **`refreshDb` is async** — no `execSync`, direct function calls.
 - **Fixture DB committed.** 5 deterministic rows spanning 3 accounts, 3 category types, tags, and splits. Tests never touch real financial data.
@@ -93,8 +93,6 @@ committed fixture.
 
 Write-tool conventions (`src/api.js`): endpoint `https://api.monarch.com/graphql`, auth headers built via `buildAuthHeaders` (either `Cookie` + `x-csrftoken` + `Origin`/`Referer` + `client-platform`/`monarch-client`, or legacy `Authorization: Token <token>` + `Client-Platform: web`). Payload-level `errors` arrays are surfaced as thrown errors. Never log or echo credentials.
 
-Budget tools (`get_budget` / `set_budget_amount`): budgets have NO mirror table — both tools hit the live API directly. Amounts use the positive-spend convention (planned 445 = plan to spend $445), the opposite of transaction amounts. `set_budget_amount` targets exactly one of a category (`updateOrCreateBudgetItem` with `timeframe: "month"`), a group (requires `groupLevelBudgetingEnabled` on the group), or the household flex budget (`updateOrCreateFlexBudgetItem`, fixed_and_flex system only), then self-verifies by re-reading `budgetData` for that month and comparing the planned amount. GraphQL operations were extracted from the Monarch web app JS bundle (introspection is disabled server-side); the read path was verified against the live API 2026-07-18. Full operation catalog (incl. rollovers, savings-goal/debt-paydown budget amounts, budget settings — not yet exposed as tools) is documented in monarch_chrome_extension `docs/api-reference.md`.
+Budget tools (`get_budget` / `set_budget_amount`): budgets have NO mirror table — both tools hit the live API directly. Amounts use the positive-spend convention (planned 445 = plan to spend $445), the opposite of transaction amounts. `set_budget_amount` targets exactly one of a category (`updateOrCreateBudgetItem` with `timeframe: "month"`), a group (requires `groupLevelBudgetingEnabled` on the group), or the household flex budget (`updateOrCreateFlexBudgetItem`, fixed_and_flex system only), then self-verifies by re-reading `budgetData` for that month and comparing the planned amount. GraphQL operations were extracted from the Monarch web app JS bundle (introspection is disabled server-side); the read path was verified against the live API 2026-07-18.
 
 Rule API quirks (both verified live 2026-07-15): (1) `deleteTransactionRule` returns `deleted: false` even on successful deletes — `deleteRule` treats the absence of payload errors as success and only echoes the raw field as `apiDeletedField`. (2) `updateTransactionRuleV2` silently ignores partial inputs while reporting success — `update_rule` therefore does fetch-merge-write: it loads the rule via `getRules`, merges the caller's fields over the full current state, converts read shapes to write shapes (`setCategoryAction` object → category ID, `setMerchantAction` object → merchant NAME, `addTagsAction` objects → tag IDs), and sends the complete input. Fields outside the `getRules` selection (goal-link, business-entity, notification, needs-review-by-user actions) are not round-tripped.
-
-The recommendation queue (queue.db + `queue_*` tools) moved out of this server in v0.6.0: it is extension-specific and now lives in the monarch_chrome_extension repo's `mcp-queue/` server, alongside its producer.
