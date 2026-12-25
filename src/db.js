@@ -49,7 +49,7 @@ export function getSchema(dbPath) {
   date            TEXT              -- YYYY-MM-DD
   original_date   TEXT              -- Original posting date
   plaid_name      TEXT              -- Raw bank descriptor
-  notes           TEXT              -- User or extension notes
+  notes           TEXT              -- Transaction notes
   pending         INTEGER (0/1)
   hide_from_reports INTEGER (0/1)
   needs_review    INTEGER (0/1)

@@ -14,7 +14,7 @@ Most Monarch Money MCP servers are **API passthroughs** — each tool call hits 
 - **Token-efficient** — pre-computed resources and SQL-level filtering mean only relevant data crosses the wire. Other servers return full API payloads on every call.
 - **Zero native dependencies** — uses Node.js built-in `node:sqlite`, no compiled extensions. Just `npm install` and go (and the CLI runs with zero external dependencies at all).
 - **Fixture-based test suite** — tested with `node:test` against a committed 5-row fixture DB and mocked GraphQL API, with no dependency on real financial data.
-- **Self-verifying write tools** — update, split, and tag transactions, manage auto-categorization rules, update monthly budgets, and review/remove recurring streams directly against the live Monarch API. Designed for the "extension/mirror as read-only sensor, agent as sole writer" architecture.
+- **Self-verifying write tools** — update, split, and tag transactions, manage auto-categorization rules, update monthly budgets, and review/remove recurring streams directly against the live Monarch API. Designed for the "local mirror as read-only sensor, agent as sole writer" architecture.
 
 **Trade-off:** This server focuses on transactions, rules, budgets, and recurring streams. For investments or cashflow projections, pair it with an API-passthrough MCP like [robcerda/monarch-mcp-server](https://github.com/robcerda/monarch-mcp-server).
 
@@ -96,20 +96,24 @@ The server exposes 4 read-only resources:
 |----------|-------------|
 | `monarch://schema` | Database schema and metadata |
 | `monarch://accounts` | All accounts with transaction counts |
-| `monarch://categories` | All categories with group/type |
-| `monarch://tags` | Deduplicated, sorted tag list |
+| `monarch://categories` | Categories present in the local mirror with group/type (use `get_categories` for unused categories) |
+| `monarch://tags` | Deduplicated, sorted tag names from the local mirror (use `get_tags` for tag IDs and unused tags) |
 
 ## Tools
 
 | Tool | Description |
 |------|-------------|
 | `query_transactions` | Execute read-only SQL (SELECT/WITH) against the transactions table |
-| `refresh_transactions` | Refresh local DB from Monarch API (`recent` = 3 months, `full` = all history) |
+| `refresh_transactions` | Refresh local DB from Monarch API (`mode`: `recent` = 3 months or `full` = all history; or optional `since` YYYY-MM-DD / `months` N) |
+| `get_tags` | List all household transaction tags with IDs, colors, and order, including unused tags (live API read) |
+| `get_categories` | List all categories with IDs and groups, including categories with 0 transactions (live API read) |
+| `get_transaction` | Fetch a single transaction by ID with full split and tag details (live API read) |
 | `update_transaction` | Set category, merchant name, notes, date, hide-from-reports, needs-review on a transaction (write) |
 | `split_transaction` | Replace a transaction's splits; amounts must sum exactly to the parent; empty array clears splits (write) |
 | `create_tag` | Create a new transaction tag, returns the tag with its ID (write) |
 | `set_transaction_tags` | Replace the full tag set on a transaction (write) |
 | `list_rules` | List all transaction rules with criteria/actions (live API read) |
+| `preview_rule` | Preview transactions matching rule criteria (with optional actions, `offset`, and `limit`) without modifying data (live API read) |
 | `create_rule` | Create an auto-categorization rule (criteria + actions) (write) |
 | `update_rule` | Update an existing rule by ID; supports partial updates via fetch-merge-write (write) |
 | `delete_rule` | Delete a rule by ID (write) |
@@ -128,9 +132,9 @@ Notes:
 - The transaction write tools (`update_transaction`, `split_transaction`, `set_transaction_tags`) **self-verify and self-sync**: after the mutation, the tool re-fetches the transaction from the live API, verifies the requested changes took effect, and upserts the live state (including split children) into the local mirror. The result is `{ transaction, verification, mirror }` — when `verification.verified` and `mirror.synced` are both true, no `refresh_transactions` is needed; otherwise the result carries a warning (and mismatch details) and the mirror is stale for that transaction until `refresh_transactions` is run. A mismatch usually means a Monarch rule or concurrent edit overrode the change.
 - Rule writes (`create_rule` / `update_rule` / `delete_rule`, especially with `applyToExistingTransactions`) can affect many transactions at once and still leave the mirror stale until `refresh_transactions`.
 - `split_transaction` validates that split amounts sum exactly to the live parent transaction amount (to the cent) before calling the API. Amounts are negative for expenses.
-- `set_transaction_tags` replaces the complete tag set; include existing tag IDs you want to keep.
+- `set_transaction_tags` replaces the complete tag set; include existing tag IDs you want to keep. Use `get_tags` to retrieve tag IDs.
 - Rule create/update mutations return no rule entity (Monarch API limitation); use `list_rules` to confirm.
-- `update_rule` genuinely supports partial updates: the Monarch update mutation silently ignores partial inputs (while reporting success), so the tool fetches the rule's current state, merges your fields over it, converts read shapes to write shapes (category/tag objects → IDs, merchant object → name), and sends the complete input. Goal-link, business-entity, notification, and needs-review-by-user actions are not round-tripped and may be reset by an update.
+- `update_rule` genuinely supports partial updates: the Monarch update mutation silently ignores partial inputs (while reporting success), so the tool fetches the rule's current state, merges your fields over it, converts read shapes to write shapes (category/tag objects → IDs, merchant object → name), and sends the complete input. Goal-link, business-entity, notification, owner, and needs-review-by-user actions are returned by `list_rules` but are not round-tripped by `update_rule` and may be reset by an update.
 - `delete_rule` treats the absence of API errors as success: Monarch's `deleted` response field is unreliable (it reports `false` even for successful deletes) and is echoed only as `apiDeletedField` for debugging.
 - Recurring streams have no local mirror table — all three recurring tools talk to the live API (Monarch models recurring as merchant-level `RecurringTransactionStream`s; the mirror's per-transaction `is_recurring` flag is derived from stream membership). The stream write tools self-verify: `review_recurring_stream` checks the mutation's returned `reviewStatus`, and `mark_stream_not_recurring` re-fetches the stream list and confirms the stream is gone. Note: Monarch's stream resolvers silently no-op on unknown IDs (no GraphQL error; `success: false` / `stream: null`) — both tools surface that as a failed `verification` rather than success.
 - Budgets have no local mirror table — `get_budget` and `set_budget_amount` both talk to the live API. Budget amounts use the **positive-spend** convention (planned `445` = plan to spend $445), the opposite of transaction amounts. `set_budget_amount` self-verifies by re-reading the month's budget after the write and comparing the planned amount (`verification.verified` in the result). Group-level targets require `groupLevelBudgetingEnabled` on the group; `flex: true` requires the fixed_and_flex budget system.
@@ -173,15 +177,20 @@ monarch-mcp --help                                 # Show full command reference
 
 # Local SQLite reads (no auth required)
 monarch-mcp schema
+monarch-mcp stats                                  # Summary stats: counts, date range, top categories/merchants, yearly spend
 monarch-mcp accounts
-monarch-mcp categories
-monarch-mcp tags
+monarch-mcp categories                             # Used categories present in local DB
+monarch-mcp tags                                   # Tag names only (for IDs: get-tags)
 monarch-mcp query "SELECT * FROM transactions LIMIT 5"   # alias: query-transactions
 
 # Live API reads (auth required)
-monarch-mcp refresh [--full | --mode <recent|full>] [--json ['{"mode":"..."}']]
+monarch-mcp refresh [--full | --mode <recent|full> | --months <N> | --since <YYYY-MM-DD>] [--json ['{...}']]
                                                    # Plain text unless --json; alias refresh-transactions always outputs JSON
+monarch-mcp get-tags [--json '{}']                 # All tags with IDs (incl. unused)
+monarch-mcp get-categories [--json '{}']           # All categories with IDs & groups (incl. unused)
+monarch-mcp get-transaction <id>                   # Single transaction detail; alias: transaction
 monarch-mcp list-rules [--json '{}']               # alias: rules
+monarch-mcp preview-rule '{"merchantNameCriteria":[...]}'  # Dry-run rule; optional actions, offset, limit
 monarch-mcp get-budget [start] [end]               # Flags: --start[-month], --end[-month], --json '<obj>'; alias: budget
 monarch-mcp get-recurring [startDate] [endDate]    # Flags: --start[-date], --end[-date], --json '<obj>'; alias: recurring
 
@@ -196,9 +205,38 @@ monarch-mcp delete-rule <id>
 monarch-mcp set-budget-amount --amount 445 --month 2026-12 --category-id <id> [--apply-to-future]
 monarch-mcp review-recurring-stream --stream-id <id> --status approved [--amount -15.99]
 monarch-mcp mark-stream-not-recurring <streamId>
+
+# CLI-only escape hatch (auth required; not an MCP tool)
+monarch-mcp graphql '<query>' ['<varsJson>']       # Flags: --file <path>, --variables/--vars <json>, --operation-name <name>, --json '<obj>'
 ```
 
-Every MCP tool command (`query`, `refresh`/`refresh-transactions`, `list-rules`, `get-budget`, `get-recurring`, and all write commands) accepts `--json '<object>'` matching the corresponding MCP tool schema (do not mix `--json '<object>'` with other flags or positional arguments).
+Every MCP tool command (`query`, `refresh`/`refresh-transactions`, `get-tags`, `get-categories`, `get-transaction`, `list-rules`, `preview-rule`, `get-budget`, `get-recurring`, and all write commands) accepts `--json '<object>'` matching the corresponding MCP tool schema (do not mix `--json '<object>'` with other flags or positional arguments).
+
+## Programmatic Usage
+
+Downstream Node.js projects can import public subpaths directly via `package.json` `"exports"` instead of duplicating SQLite, token, or GraphQL client logic:
+
+| Subpath | Primary Exports |
+|---------|-----------------|
+| `monarch-mcp` | `createServer`, `SERVER_NAME`, `SERVER_VERSION` |
+| `monarch-mcp/config` | `defaultDataDir`, `resolveDataDir`, `resolveDbPath` |
+| `monarch-mcp/db` | `queryDb`, `getSchema`, `getStats` |
+| `monarch-mcp/token` | `loadToken`, `buildAuthHeaders`, `tokenStatus`, `extractCsrfFromCookie`, `defaultTokenPath` |
+| `monarch-mcp/api` | `API_URL`, `graphqlRequest`, `getTransaction`, `getTags`, `getCategories`, `getRules`, `previewRule`, plus write mutations |
+| `monarch-mcp/refresh` | `refreshDb` |
+| `monarch-mcp/operations` | Validated shared operation handlers (`getStatsOp`, `getTagsOp`, `getCategoriesOp`, `getTransactionOp`, `previewRuleOp`, `executeGraphqlOp`, `refreshTransactionsOp`, etc.) |
+
+```js
+import { resolveDbPath } from 'monarch-mcp/config';
+import { queryDb } from 'monarch-mcp/db';
+import { loadToken } from 'monarch-mcp/token';
+import { getRules } from 'monarch-mcp/api';
+
+const rows = queryDb('SELECT COUNT(*) AS n FROM transactions', resolveDbPath());
+const rules = await getRules(loadToken());
+```
+
+Internal modules (`src/fetch.js`, `src/import.js`, `src/mirror.js`) remain unexported. On Node.js `>=22.12.0`, all exported subpaths also support synchronous CommonJS `require('monarch-mcp/db')`. A generic, personal-data-free Agent Skill for CLI usage is bundled at `.agents/skills/monarch-cli/SKILL.md`.
 
 ## Environment Variables
 
