@@ -50,7 +50,15 @@ describe('CLI', () => {
     assert.ok(output.includes('monarch-mcp'), 'should mention monarch-mcp');
     assert.ok(output.includes('init'), 'should list init command');
     assert.ok(output.includes('refresh'), 'should list refresh command');
+    assert.ok(output.includes('--since'), 'should document refresh --since');
+    assert.ok(output.includes('--months'), 'should document refresh --months');
     assert.ok(output.includes('serve'), 'should list serve command');
+    assert.ok(output.includes('stats'), 'should list stats command');
+    assert.ok(output.includes('get-tags'), 'should list get-tags command');
+    assert.ok(output.includes('get-categories'), 'should list get-categories command');
+    assert.ok(output.includes('get-transaction'), 'should list get-transaction command');
+    assert.ok(output.includes('preview-rule'), 'should list preview-rule command');
+    assert.ok(output.includes('graphql'), 'should list graphql command');
     assert.ok(output.includes('get-budget'), 'should list get-budget command');
     assert.ok(output.includes('review-recurring-stream'), 'should list review-recurring-stream command');
   });
@@ -104,6 +112,18 @@ describe('CLI', () => {
     const schema = JSON.parse(run('schema', env));
     assert.ok(schema.schema.includes('TABLE: transactions'));
     assert.equal(schema.metadata.length, 4);
+
+    const stats = JSON.parse(run('stats', env));
+    assert.deepEqual(Object.keys(stats).sort(), [
+      'accounts',
+      'byCategoryType',
+      'byYear',
+      'dateRange',
+      'topCategories',
+      'topMerchants',
+      'total',
+    ]);
+    assert.equal(stats.total[0].n, 5);
 
     const accounts = JSON.parse(run('accounts', env));
     assert.equal(accounts.length, 3);
@@ -166,6 +186,7 @@ describe('CLI live commands and argument validation (in-process runCli with stri
       MONARCH_TOKEN: process.env.MONARCH_TOKEN,
       MONARCH_COOKIE: process.env.MONARCH_COOKIE,
       MONARCH_CSRF_TOKEN: process.env.MONARCH_CSRF_TOKEN,
+      HOME: process.env.HOME,
     };
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'monarch-cli-live-'));
     fs.copyFileSync(FIXTURE_DB, path.join(tmpDir, 'monarch.db'));
@@ -188,10 +209,11 @@ describe('CLI live commands and argument validation (in-process runCli with stri
     let i = 0;
     const calls = [];
     globalThis.fetch = (url, opts) => {
+      const body = opts?.body ? JSON.parse(opts.body) : null;
+      calls.push({ url, opts, body });
       if (i >= payloads.length) {
         throw new Error(`Unexpected fetch #${i + 1} (only ${payloads.length} queued)`);
       }
-      calls.push({ url, opts, body: JSON.parse(opts.body) });
       const data = payloads[i++];
       return Promise.resolve({
         ok: true,
@@ -253,6 +275,254 @@ describe('CLI live commands and argument validation (in-process runCli with stri
     assert.equal(await runCli(['refresh_transactions', '--json', '{"mode":"full"}'], cap3.io), 0);
     assert.equal(JSON.parse(cap3.stdout).imported, 1);
     assert.equal(calls.length, 3);
+  });
+
+  it('stats, tags, and categories work without auth and without calling fetch', async () => {
+    delete process.env.MONARCH_TOKEN;
+    delete process.env.MONARCH_COOKIE;
+    delete process.env.MONARCH_CSRF_TOKEN;
+    process.env.HOME = '/tmp/nonexistent-home';
+    const calls = mockFetchStrict();
+
+    const sCap = makeIo();
+    assert.equal(await runCli(['stats'], sCap.io), 0);
+    const stats = JSON.parse(sCap.stdout);
+    assert.equal(stats.total[0].n, 5);
+    assert.equal(stats.dateRange[0].range, '2026-01-15 to 2026-01-18');
+    assert.equal(stats.accounts.length, 3);
+
+    const tCap = makeIo();
+    assert.equal(await runCli(['tags'], tCap.io), 0);
+    assert.deepEqual(JSON.parse(tCap.stdout), ['Grocery']);
+
+    const cCap = makeIo();
+    assert.equal(await runCli(['categories'], cCap.io), 0);
+    assert.equal(JSON.parse(cCap.stdout).length, 5);
+
+    assert.equal(calls.length, 0);
+  });
+
+  it('refresh supports --since, --since=, --months, --months=, --json=true/false, and JSON payloads', async () => {
+    const calls = mockFetchStrict(
+      { allTransactions: { totalCount: 1, results: [makeTxn({ id: 'txn-s1' })] } },
+      { allTransactions: { totalCount: 1, results: [makeTxn({ id: 'txn-s2' })] } },
+      { allTransactions: { totalCount: 1, results: [makeTxn({ id: 'txn-m1' })] } },
+      { allTransactions: { totalCount: 1, results: [makeTxn({ id: 'txn-m2' })] } },
+      { allTransactions: { totalCount: 1, results: [makeTxn({ id: 'txn-j1' })] } },
+      { allTransactions: { totalCount: 1, results: [makeTxn({ id: 'txn-j2' })] } },
+      { allTransactions: { totalCount: 1, results: [makeTxn({ id: 'txn-jt' })] } },
+      { allTransactions: { totalCount: 1, results: [makeTxn({ id: 'txn-jf' })] } },
+    );
+
+    const cap1 = makeIo();
+    assert.equal(await runCli(['refresh', '--since', '2026-01-01'], cap1.io), 0);
+    assert.match(cap1.stderr, /Fetching transactions since 2026-01-01/);
+    assert.match(cap1.stdout, /Database updated with 1 transactions since 2026-01-01/);
+    assert.deepEqual(calls[0].body.variables.filters, { startDate: '2026-01-01' });
+
+    const cap2 = makeIo();
+    assert.equal(await runCli(['refresh', '--since=2026-01-15', '--json'], cap2.io), 0);
+    assert.equal(JSON.parse(cap2.stdout).imported, 1);
+    assert.deepEqual(calls[1].body.variables.filters, { startDate: '2026-01-15' });
+
+    const cap3 = makeIo();
+    assert.equal(await runCli(['refresh', '--json', '--months', '6'], cap3.io), 0);
+    assert.match(cap3.stderr, /last 6 months/);
+    assert.equal(JSON.parse(cap3.stdout).imported, 1);
+    assert.match(calls[2].body.variables.filters.startDate, /^\d{4}-\d{2}-\d{2}$/);
+
+    const cap4 = makeIo();
+    assert.equal(await runCli(['refresh', '--months=1'], cap4.io), 0);
+    assert.match(cap4.stderr, /last 1 month\./);
+    assert.match(cap4.stdout, /last 1 month/);
+
+    const cap5 = makeIo();
+    assert.equal(await runCli(['refresh_transactions', '--json', '{"since":"2026-01-01"}'], cap5.io), 0);
+    assert.equal(JSON.parse(cap5.stdout).imported, 1);
+    assert.deepEqual(calls[4].body.variables.filters, { startDate: '2026-01-01' });
+
+    const cap6 = makeIo();
+    assert.equal(await runCli(['refresh_transactions', '--json', '{"months":6}'], cap6.io), 0);
+    assert.equal(JSON.parse(cap6.stdout).imported, 1);
+
+    const cap7 = makeIo();
+    assert.equal(await runCli(['refresh', '--json=true', '--since', '2026-01-01'], cap7.io), 0);
+    assert.equal(JSON.parse(cap7.stdout).imported, 1);
+    assert.deepEqual(calls[6].body.variables.filters, { startDate: '2026-01-01' });
+
+    const cap8 = makeIo();
+    assert.equal(await runCli(['refresh', '--json=false', '--since', '2026-01-01'], cap8.io), 0);
+    assert.match(cap8.stdout, /^Database updated with 1 transactions since 2026-01-01\n$/);
+    assert.deepEqual(calls[7].body.variables.filters, { startDate: '2026-01-01' });
+    assert.equal(calls.length, 8);
+  });
+
+  it('get-tags, get-categories, get-transaction (and aliases), and preview-rule work end-to-end', async () => {
+    const calls = mockFetchStrict(
+      { householdTransactionTags: [{ id: 'tag-1', name: 'Travel', color: '#00aa88', order: 0 }] },
+      { householdTransactionTags: [{ id: 'tag-1', name: 'Travel', color: '#00aa88', order: 0 }] },
+      { categories: [{ id: 'cat-1', name: 'Groceries', group: { id: 'grp-1', name: 'Food', type: 'expense' } }] },
+      { categories: [{ id: 'cat-1', name: 'Groceries', group: { id: 'grp-1', name: 'Food', type: 'expense' } }] },
+      { getTransaction: makeTxn({ id: 'txn-002' }) },
+      { getTransaction: makeTxn({ id: 'txn-002' }) },
+      { getTransaction: makeTxn({ id: 'txn-002' }) },
+      { getTransaction: null },
+      { transactionRulePreview: { totalCount: 2, results: [] } },
+      { transactionRulePreview: { totalCount: 2, results: [] } },
+    );
+
+    const gt1 = makeIo();
+    assert.equal(await runCli(['get-tags'], gt1.io), 0);
+    assert.equal(JSON.parse(gt1.stdout)[0].id, 'tag-1');
+
+    const gt2 = makeIo();
+    assert.equal(await runCli(['get_tags', '--json', '{}'], gt2.io), 0);
+    assert.equal(JSON.parse(gt2.stdout)[0].name, 'Travel');
+
+    const gc1 = makeIo();
+    assert.equal(await runCli(['get-categories'], gc1.io), 0);
+    assert.equal(JSON.parse(gc1.stdout)[0].id, 'cat-1');
+
+    const gc2 = makeIo();
+    assert.equal(await runCli(['get_categories', '--json', '{}'], gc2.io), 0);
+    assert.equal(JSON.parse(gc2.stdout)[0].name, 'Groceries');
+
+    const tx1 = makeIo();
+    assert.equal(await runCli(['get-transaction', 'txn-002'], tx1.io), 0);
+    assert.equal(JSON.parse(tx1.stdout).id, 'txn-002');
+
+    const tx2 = makeIo();
+    assert.equal(await runCli(['transaction', 'txn-002'], tx2.io), 0);
+    assert.equal(JSON.parse(tx2.stdout).id, 'txn-002');
+
+    const tx3 = makeIo();
+    assert.equal(await runCli(['get_transaction', '--json', '{"id":"txn-002"}'], tx3.io), 0);
+    assert.equal(JSON.parse(tx3.stdout).id, 'txn-002');
+
+    const txMissing = makeIo();
+    assert.equal(await runCli(['get-transaction', 'txn-missing'], txMissing.io), 1);
+    assert.match(txMissing.stderr, /not found/i);
+
+    const pr1 = makeIo();
+    assert.equal(await runCli([
+      'preview-rule',
+      '{"merchantNameCriteria":[{"operator":"contains","value":"Coffee"}]}',
+    ], pr1.io), 0);
+    assert.equal(JSON.parse(pr1.stdout).totalCount, 2);
+    assert.deepEqual(calls[8].body.variables, {
+      rule: { merchantNameCriteria: [{ operator: 'contains', value: 'Coffee' }] },
+      offset: 0,
+      limit: 30,
+    });
+
+    const pr2 = makeIo();
+    assert.equal(await runCli([
+      'preview_rule',
+      '--json',
+      '{"merchantNameCriteria":[{"operator":"eq","value":"Acme"}],"setCategoryAction":"cat-1","offset":5,"limit":10}',
+    ], pr2.io), 0);
+    assert.equal(JSON.parse(pr2.stdout).totalCount, 2);
+    assert.deepEqual(calls[9].body.variables, {
+      rule: { merchantNameCriteria: [{ operator: 'eq', value: 'Acme' }], setCategoryAction: 'cat-1' },
+      offset: 5,
+      limit: 10,
+    });
+    assert.equal(calls.length, 10);
+  });
+
+  it('graphql supports positional query/vars, flags, --file, --json, and surfaces GraphQL errors', async () => {
+    const queryFile = path.join(tmpDir, 'probe.gql');
+    fs.writeFileSync(queryFile, 'query FromFile($x: Int) { categories { id } }\n');
+
+    const calls = mockFetchStrict(
+      { categories: [{ id: 'c1' }] },
+      { getTransaction: { id: 't1' } },
+      { categories: [{ id: 'c2' }] },
+      { categories: [{ id: 'c3' }] },
+      { categories: [{ id: 'c4' }] },
+      { categories: [{ id: 'c5' }] },
+      { categories: [{ id: 'c6' }] },
+    );
+
+    const g1 = makeIo();
+    assert.equal(await runCli(['graphql', '{ categories { id } }'], g1.io), 0);
+    assert.deepEqual(JSON.parse(g1.stdout), { categories: [{ id: 'c1' }] });
+    assert.deepEqual(calls[0].body, { query: '{ categories { id } }', variables: {} });
+    assert.equal('operationName' in calls[0].body, false);
+
+    const g2 = makeIo();
+    assert.equal(await runCli(['graphql', 'query($id: UUID!) { getTransaction(id: $id) { id } }', '{"id":"t1"}'], g2.io), 0);
+    assert.deepEqual(JSON.parse(g2.stdout), { getTransaction: { id: 't1' } });
+    assert.deepEqual(calls[1].body.variables, { id: 't1' });
+
+    const g3 = makeIo();
+    assert.equal(await runCli(['graphql', 'query Q { categories { id } }', '--variables', '{"a":1}', '--operation-name', 'Q'], g3.io), 0);
+    assert.deepEqual(calls[2].body, { query: 'query Q { categories { id } }', variables: { a: 1 }, operationName: 'Q' });
+
+    const g4 = makeIo();
+    assert.equal(await runCli(['graphql', 'query Q { categories { id } }', '--vars={"a":2}', '--operation-name=Q'], g4.io), 0);
+    assert.deepEqual(calls[3].body, { query: 'query Q { categories { id } }', variables: { a: 2 }, operationName: 'Q' });
+
+    const g5 = makeIo();
+    assert.equal(await runCli(['graphql', '--file', queryFile, '--variables', '{"x":3}', '--operation-name', 'FromFile'], g5.io), 0);
+    assert.match(calls[4].body.query, /query FromFile/);
+    assert.deepEqual(calls[4].body.variables, { x: 3 });
+    assert.equal(calls[4].body.operationName, 'FromFile');
+
+    const g6 = makeIo();
+    assert.equal(await runCli(['graphql', `--file=${queryFile}`, '--vars', '{"x":4}'], g6.io), 0);
+    assert.deepEqual(calls[5].body.variables, { x: 4 });
+
+    const g7 = makeIo();
+    assert.equal(await runCli(['graphql', '--json', '{"query":"{ categories { id } }","variables":{"a":5},"operationName":"Op"}'], g7.io), 0);
+    assert.deepEqual(calls[6].body, { query: '{ categories { id } }', variables: { a: 5 }, operationName: 'Op' });
+    assert.equal(calls.length, 7);
+
+    // Server GraphQL error exits 1
+    globalThis.fetch = () => Promise.resolve({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({ errors: [{ message: 'Invalid field' }] }),
+    });
+    const gErr = makeIo();
+    assert.equal(await runCli(['graphql', '{ bogus }'], gErr.io), 1);
+    assert.match(gErr.stderr, /Invalid field/);
+  });
+
+  it('refresh and graphql pre-validate bad arguments before loading auth or printing progress banners', async () => {
+    delete process.env.MONARCH_TOKEN;
+    delete process.env.MONARCH_COOKIE;
+    delete process.env.MONARCH_CSRF_TOKEN;
+    process.env.HOME = '/tmp/nonexistent-home';
+    const calls = mockFetchStrict();
+
+    const badRefreshCases = [
+      [['refresh', '--since', '2026-02-30'], /YYYY-MM-DD/],
+      [['refresh', '--months', '9999'], /1200|between 1 and 1200/i],
+      [['refresh', '--json', '{"since":"2026-02-30"}'], /YYYY-MM-DD/],
+      [['refresh', '--json', '{"months":1201}'], /1200|between 1 and 1200/i],
+    ];
+    for (const [argv, pattern] of badRefreshCases) {
+      const cap = makeIo();
+      assert.equal(await runCli(argv, cap.io), 1, `expected exit 1 for ${argv.join(' ')}`);
+      assert.match(cap.stderr, pattern);
+      assert.ok(!cap.stderr.includes('Fetching'), `must not print Fetching banner for ${argv.join(' ')}`);
+    }
+
+    const badGqlCases = [
+      [['graphql', '   '], /query must be a non-empty string/i],
+      [['graphql', '{ x }', '--operation-name', ''], /operationName must be a non-empty string/i],
+      [['graphql', '--json', '{"query":""}'], /query must be a non-empty string/i],
+      [['graphql', '--json', '{"query":"{ x }","operationName":"   "}'], /operationName must be a non-empty string/i],
+      [['graphql', '--file', tmpDir], /Failed to read GraphQL query file/i],
+      [['graphql', '--json', '{"query":"{ x }","variables":null}'], /variables must be a JSON object/i],
+    ];
+    for (const [argv, pattern] of badGqlCases) {
+      const cap = makeIo();
+      assert.equal(await runCli(argv, cap.io), 1, `expected exit 1 for ${argv.join(' ')}`);
+      assert.match(cap.stderr, pattern);
+    }
+    assert.equal(calls.length, 0);
   });
 
   it('supports MONARCH_COOKIE + MONARCH_CSRF_TOKEN env auth in CLI commands', async () => {
@@ -446,7 +716,117 @@ describe('CLI live commands and argument validation (in-process runCli with stri
       [['refresh', '--json', '[]'], /--json must be a JSON object/],
       [['create-tag', '-x'], /Unknown flag: -x/],
       [['delete-rule', '-x'], /Unknown flag: -x/],
+      // stats, get-tags, get-categories, get-transaction, preview-rule rejections
+      [['stats', 'extra'], /Unexpected argument/],
+      [['stats', '--bogus'], /Unknown flag/],
+      [['stats', '--json', '{}'], /Unknown flag/],
+      [['get-tags', 'extra'], /Unexpected argument/],
+      [['get-tags', '--bogus'], /Unknown flag/],
+      [['get-tags', '--json', '{"x":1}'], /Unexpected field/],
+      [['get-categories', 'extra'], /Unexpected argument/],
+      [['get-categories', '--bogus'], /Unknown flag/],
+      [['get-categories', '--json', '{"x":1}'], /Unexpected field/],
+      [['get-transaction'], /Usage:/],
+      [['get-transaction', 'a', 'b'], /Usage:/],
+      [['transaction', '--json', '{"id":"t1"}', 't2'], /Cannot combine --json/],
+      [['get-transaction', '-x'], /Unknown flag: -x/],
+      [['get-transaction', ''], /id must be a non-empty string/],
+      [['get-transaction', '--json', '{"id":"t1","extra":1}'], /Unknown get_transaction field/],
+      [['preview-rule'], /Usage:/],
+      [['preview-rule', '{}', '{}'], /Usage:/],
+      [['preview-rule', 'not-json'], /Invalid JSON/],
+      [['preview-rule', '[]'], /must be a JSON object/],
+      [['preview-rule', '--json', '{}', '{}'], /Cannot combine --json/],
+      [['preview-rule', '{}'], /criteria field/],
+      [['preview-rule', '{"merchantNameCriteria":[{"operator":"eq","value":"X"}],"applyToExistingTransactions":true}'], /Unknown preview_rule field/],
+      [['preview-rule', '{"merchantNameCriteria":[{"operator":"eq","value":"X"}],"offset":-1}'], /offset/],
+      [['preview-rule', '{"merchantNameCriteria":[{"operator":"eq","value":"X"}],"limit":101}'], /limit/],
+      // refresh --since / --months / --json conflicts and bad values
+      [['refresh', '--full', '--since', '2026-01-01'], /Cannot combine/],
+      [['refresh', '--full', '--months', '6'], /Cannot combine/],
+      [['refresh', '--mode', 'full', '--since', '2026-01-01'], /Cannot combine/],
+      [['refresh', '--mode', 'full', '--months', '6'], /Cannot combine/],
+      [['refresh', '--since', '2026-01-01', '--months', '6'], /Cannot combine/],
+      [['refresh', '--json', '{"mode":"recent"}', '--since', '2026-01-01'], /Cannot combine --json/],
+      [['refresh', '--json', '{"mode":"recent"}', '--months', '6'], /Cannot combine --json/],
+      [['refresh', '--json', '{"since":"2026-01-01"}', '--json', '{"months":6}'], /more than once/],
+      [['refresh', '--json', '{"mode":"full","since":"2026-01-01"}'], /Cannot combine/],
+      [['refresh', '--json', '{"since":"2026-01-01","months":6}'], /Cannot combine/],
+      [['refresh', '--since'], /Missing value for --since/],
+      [['refresh', '--since', '--json'], /Missing value for --since/],
+      [['refresh', '--months'], /Missing value for --months/],
+      [['refresh', '--months', '--json'], /Missing value for --months/],
+      [['refresh', '--since', '2026-1-1'], /YYYY-MM-DD/],
+      [['refresh', '--since', '2026-02-30'], /YYYY-MM-DD/],
+      [['refresh', '--months', '0'], /positive integer/],
+      [['refresh', '--months', '-2'], /positive integer/],
+      [['refresh', '--months', '1.5'], /positive integer/],
+      [['refresh', '--months', 'abc'], /positive integer/],
+      [['refresh', '--months='], /positive integer/],
+      [['refresh', '--months', '1201'], /between 1 and 1200/],
+      [['refresh', '--json', '{"months":"6"}'], /integer/],
+      [['refresh', '--json', '{"unknown":1}'], /Unknown refresh field/],
+      // graphql conflicts and invalid args
+      [['graphql'], /Usage:/],
+      [['graphql', '--variables', '{}'], /Usage:/],
+      [['graphql', '{ x }', '{}', 'extra'], /Usage:/],
+      [['graphql', '--json', '{"query":"{ x }"}', '--variables', '{}'], /Cannot combine --json/],
+      [['graphql', '--json', '{"query":"{ x }"}', '{ x }'], /Cannot combine --json/],
+      [['graphql', '--file', 'q.gql', '{ x }'], /Cannot combine --file/],
+      [['graphql', '--file', ''], /--file path must be a non-empty string/],
+      [['graphql', '--file='], /--file path must be a non-empty string/],
+      [['graphql', '--file', '/nonexistent/path/query.gql'], /Failed to read GraphQL query file/],
+      [['graphql', '{ x }', '--variables', '{}', '--vars', '{}'], /Conflicting flags/],
+      [['graphql', '{ x }', '{}', '--variables', '{}'], /not both/],
+      [['graphql', '{ x }', '{}', '--vars', '{}'], /not both/],
+      [['graphql', '{ x }', 'not-json'], /Invalid JSON for variables/],
+      [['graphql', '{ x }', '--vars', '{bad'], /Invalid JSON for --vars/],
+      [['graphql', '{ x }', '[1,2]'], /variables must be a JSON object/],
+      [['graphql', '{ x }', '--variables', 'null'], /--variables must be a JSON object/],
+      [['graphql', '--json', '{"query":"{ x }","variables":[]}'], /variables must be a JSON object/],
+      [['graphql', '--json', '{"query":""}'], /query must be a non-empty string/],
+      [['graphql', '--json', '{"query":123}'], /query must be a non-empty string/],
+      [['graphql', '{ x }', '--operation-name', ''], /operationName must be a non-empty string/],
+      [['graphql', '--json', '{"query":"{ x }","operationName":""}'], /operationName must be a non-empty string/],
+      [['graphql', '--json', '{"query":"{ x }","extra":1}'], /Unknown graphql field/],
+      [['graphql', '--file'], /Missing value for --file/],
+      [['graphql', '{ x }', '--variables'], /Missing value for --variables/],
+      [['graphql', '{ x }', '--vars'], /Missing value for --vars/],
+      [['graphql', '{ x }', '--operation-name'], /Missing value for --operation-name/],
+      [['graphql', '--json'], /Missing value for --json/],
+      [['graphql', '--file', '--variables', '{}'], /Missing value for --file/],
+      [['graphql', '-x'], /Unknown flag: -x/],
+      [['graphql', '--bogus'], /Unknown flag: --bogus/],
+      // Duplicate flags on refresh
+      [['refresh', '--since', '2026-02-30', '--since', '2026-01-01'], /Duplicate flag: --since/],
+      [['refresh', '--since=2026-01-01', '--since=2026-02-01'], /Duplicate flag: --since/],
+      [['refresh', '--months', '1201', '--months', '6'], /Duplicate flag: --months/],
+      [['refresh', '--months=3', '--months', '6'], /Duplicate flag: --months/],
+      [['refresh', '--mode', 'full', '--mode', 'recent', '--since', '2026-01-01'], /Duplicate flag: --mode/],
+      [['refresh', '--full', '--full'], /Duplicate flag: --full/],
+      [['refresh', '--full', '--full=false'], /Duplicate flag: --full/],
+      [['refresh', '--json', '{"since":"2026-01-01"}', '--json=false'], /Duplicate flag: --json/],
+      [['refresh', '--json=false', '--json', '{"since":"2026-01-01"}'], /Duplicate flag: --json/],
+      [['refresh', '--json', '{"since":"2026-01-01"}', '--json=true'], /Duplicate flag: --json/],
+      [['refresh', '--json=true', '--json', '{"since":"2026-01-01"}'], /Duplicate flag: --json/],
+      [['refresh', '--json', '{"since":"2026-01-01"}', '--json'], /Duplicate flag: --json/],
+      [['refresh', '--json', '--json', '{"since":"2026-01-01"}'], /Duplicate flag: --json/],
+      [['refresh', '--json', '--json'], /Duplicate flag: --json/],
+      [['refresh', '--json', '{"x":"--help"}'], /Unknown refresh field/],
+      // Duplicate flags on graphql & parseArgs commands
+      [['graphql', '{ x }', '--variables', '{bad', '--variables', '{}'], /Duplicate flag: --variables/],
+      [['graphql', '{ x }', '--vars', '{"a":1}', '--vars={"b":2}'], /Duplicate flag: --vars/],
+      [['graphql', '{ x }', '--operation-name', 'A', '--operation-name', 'B'], /Duplicate flag: --operation-name/],
+      [['graphql', '--json', '{"query":"{ a }"}', '--json', '{"query":"{ b }"}'], /Duplicate flag: --json/],
+      [['set-budget-amount', '--amount', '100', '--month', '2026-12', '--flex', '--flex'], /Duplicate flag: --flex/],
     ];
+
+    const emptyGqlFile = path.join(tmpDir, 'empty.gql');
+    fs.writeFileSync(emptyGqlFile, '   \n');
+    const validGqlFile = path.join(tmpDir, 'valid.gql');
+    fs.writeFileSync(validGqlFile, '{ categories { id } }\n');
+    errorCases.push([['graphql', '--file', emptyGqlFile], /query must be a non-empty string/]);
+    errorCases.push([['graphql', '--file', '/nonexistent.gql', '--file', validGqlFile], /Duplicate flag: --file/]);
 
     for (const [argv, pattern] of errorCases) {
       const cap = makeIo();
@@ -455,10 +835,24 @@ describe('CLI live commands and argument validation (in-process runCli with stri
       assert.match(cap.stderr, pattern, `unexpected stderr for ${argv.join(' ')}: ${cap.stderr}`);
     }
 
-    // Subcommand -h prints help and exits 0 without touching the API
-    const helpCap = makeIo();
-    assert.equal(await runCli(['delete-rule', '-h'], helpCap.io), 0);
-    assert.ok(helpCap.stdout.includes('monarch-mcp'));
+    // Subcommand -h / --help prints help and exits 0 without touching the API or reading files
+    for (const argv of [
+      ['delete-rule', '-h'],
+      ['stats', '-h'],
+      ['get-tags', '-h'],
+      ['get-categories', '-h'],
+      ['get-transaction', '-h'],
+      ['preview-rule', '-h'],
+      ['graphql', '-h'],
+      ['graphql', '--file', '/nonexistent/path/ignored.gql', '--help'],
+      ['refresh', '--months', 'abc', '--help'],
+      ['refresh', '--json', '{', '--help'],
+      ['refresh', '--since', '2026-02-30', '--help'],
+    ]) {
+      const helpCap = makeIo();
+      assert.equal(await runCli(argv, helpCap.io), 0, `expected exit 0 for ${argv.join(' ')}`);
+      assert.ok(helpCap.stdout.includes('monarch-mcp'));
+    }
     assert.equal(calls.length, 0);
   });
 });

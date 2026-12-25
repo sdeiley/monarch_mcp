@@ -6,16 +6,22 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   getSchemaOp,
+  getStatsOp,
   listAccountsOp,
   listCategoriesOp,
   listTagsOp,
   queryTransactionsOp,
   refreshTransactionsOp,
+  getTagsOp,
+  getCategoriesOp,
+  getTransactionOp,
+  executeGraphqlOp,
   updateTransactionOp,
   splitTransactionOp,
   createTagOp,
   setTransactionTagsOp,
   listRulesOp,
+  previewRuleOp,
   createRuleOp,
   updateRuleOp,
   deleteRuleOp,
@@ -97,6 +103,19 @@ describe('operations (local SQLite)', () => {
     assert.throws(() => queryTransactionsOp('', FIXTURE_DB), /non-empty string/i);
     assert.throws(() => queryTransactionsOp('DELETE FROM transactions', FIXTURE_DB), /SELECT/i);
   });
+
+  it('getStatsOp returns all 7 fixture summary sections and throws on missing DB', () => {
+    const stats = getStatsOp(FIXTURE_DB);
+    assert.equal(stats.total[0].n, 5);
+    assert.equal(stats.dateRange[0].range, '2026-01-15 to 2026-01-18');
+    assert.equal(stats.byCategoryType.length, 3);
+    assert.equal(stats.topCategories.length, 5);
+    assert.equal(stats.topMerchants[0].merchant_name, 'Whole Foods');
+    assert.equal(stats.byYear[0].spending, -580.99);
+    assert.equal(stats.accounts.length, 3);
+
+    assert.throws(() => getStatsOp('/nonexistent/path/monarch.db'), /Database not found/);
+  });
 });
 
 describe('operations (live API with strict mocked fetch)', () => {
@@ -124,11 +143,11 @@ describe('operations (live API with strict mocked fetch)', () => {
     let idx = 0;
     calls = [];
     globalThis.fetch = (url, opts) => {
+      const body = opts?.body ? JSON.parse(opts.body) : null;
+      calls.push({ url, opts, body });
       if (idx >= responses.length) {
         throw new Error(`Unexpected fetch #${idx + 1} (only ${responses.length} queued)`);
       }
-      const body = JSON.parse(opts.body);
-      calls.push({ url, opts, body });
       const entry = responses[idx++];
       if (entry instanceof Error) return Promise.reject(entry);
       return Promise.resolve({
@@ -160,11 +179,214 @@ describe('operations (live API with strict mocked fetch)', () => {
     assert.ok(fs.existsSync(path.join(freshDir, 'monarch.db')));
   });
 
+  it('refreshTransactionsOp validates since, months, calendar dates, and conflicting combinations', async () => {
+    mockFetchStrict();
+    // Malformed since
+    for (const badSince of ['01/01/2026', '2026-1-1', '', null, 123]) {
+      await assert.rejects(() => refreshTransactionsOp(FAKE_TOKEN, { since: badSince }), /YYYY-MM-DD/);
+    }
+    // Impossible calendar dates
+    for (const impossibleDate of [
+      '2026-02-30',
+      '2026-02-29',
+      '1900-02-29',
+      '2026-13-01',
+      '2026-04-31',
+      '2026-00-10',
+      '2026-01-00',
+    ]) {
+      await assert.rejects(() => refreshTransactionsOp(FAKE_TOKEN, { since: impossibleDate }), /YYYY-MM-DD/);
+    }
+    // Invalid months
+    for (const badMonths of [0, -1, 1.5, '6', null, NaN, Infinity, 1201]) {
+      await assert.rejects(() => refreshTransactionsOp(FAKE_TOKEN, { months: badMonths }), /integer/i);
+    }
+    // Null mode
+    await assert.rejects(() => refreshTransactionsOp(FAKE_TOKEN, { mode: null }), /recent.*full/i);
+    // Conflicting combinations
+    await assert.rejects(() => refreshTransactionsOp(FAKE_TOKEN, { mode: 'full', since: '2026-01-01' }), /Cannot combine/i);
+    await assert.rejects(() => refreshTransactionsOp(FAKE_TOKEN, { mode: 'full', months: 6 }), /Cannot combine/i);
+    await assert.rejects(() => refreshTransactionsOp(FAKE_TOKEN, { since: '2026-01-01', months: 6 }), /Cannot combine/i);
+    // Invalid onBatch / dataDir
+    await assert.rejects(() => refreshTransactionsOp(FAKE_TOKEN, { onBatch: 'not-fn' }), /function/i);
+    await assert.rejects(() => refreshTransactionsOp(FAKE_TOKEN, { dataDir: '' }), /dataDir/i);
+    assert.equal(calls.length, 0);
+
+    // Leap day since succeeds
+    mockFetchStrict({
+      allTransactions: { totalCount: 1, results: [makeTxn({ id: 'txn-901' })] },
+    });
+    const leapRes = await refreshTransactionsOp(FAKE_TOKEN, { since: '2024-02-29', dataDir: tmpDir });
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].body.variables.filters, { startDate: '2024-02-29' });
+    assert.match(leapRes.message, /since 2024-02-29/);
+
+    // months succeeds
+    mockFetchStrict({
+      allTransactions: { totalCount: 1, results: [makeTxn({ id: 'txn-902' })] },
+    });
+    const monthsRes = await refreshTransactionsOp(FAKE_TOKEN, { months: 6, dataDir: tmpDir });
+    assert.equal(calls.length, 1);
+    assert.match(monthsRes.message, /last 6 months/);
+
+    // Explicit undefined keys handled cleanly
+    mockFetchStrict({
+      allTransactions: { totalCount: 1, results: [makeTxn({ id: 'txn-903' })] },
+    });
+    const undefRes = await refreshTransactionsOp(FAKE_TOKEN, {
+      mode: undefined,
+      since: '2026-01-01',
+      months: undefined,
+      dataDir: tmpDir,
+    });
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].body.variables.filters, { startDate: '2026-01-01' });
+    assert.match(undefRes.message, /since 2026-01-01/);
+  });
+
+  it('getTagsOp and getCategoriesOp fetch live reference data', async () => {
+    mockFetchStrict(
+      { householdTransactionTags: [{ id: 'tag-1', name: 'Travel', color: '#00aa88', order: 0 }] },
+      { categories: [{ id: 'cat-1', name: 'Groceries', group: { id: 'grp-1', name: 'Food', type: 'expense' } }] },
+    );
+
+    const tags = await getTagsOp(FAKE_TOKEN);
+    assert.deepEqual(tags, [{ id: 'tag-1', name: 'Travel', color: '#00aa88', order: 0 }]);
+    assert.match(calls[0].body.query, /householdTransactionTags/);
+
+    const categories = await getCategoriesOp(FAKE_TOKEN);
+    assert.deepEqual(categories, [
+      { id: 'cat-1', name: 'Groceries', group: { id: 'grp-1', name: 'Food', type: 'expense' } },
+    ]);
+    assert.match(calls[1].body.query, /categories/);
+    assert.equal(calls.length, 2);
+  });
+
+  it('getTransactionOp validates id, trims whitespace, returns live txn, and throws when missing', async () => {
+    mockFetchStrict();
+    const badCases = [
+      [null, /get_transaction must be a JSON object/i],
+      [[], /get_transaction must be a JSON object/i],
+      ['txn-002', /get_transaction must be a JSON object/i],
+      [new Date(), /get_transaction must be a JSON object/i],
+      [{}, /id must be a non-empty string/i],
+      [{ id: '' }, /id must be a non-empty string/i],
+      [{ id: '   ' }, /id must be a non-empty string/i],
+      [{ id: 123 }, /id must be a non-empty string/i],
+      [{ id: null }, /id must be a non-empty string/i],
+      [{ id: 't1', extra: true }, /Unknown get_transaction field/i],
+    ];
+    for (const [badArgs, pattern] of badCases) {
+      await assert.rejects(() => getTransactionOp(FAKE_TOKEN, badArgs), pattern);
+    }
+    assert.equal(calls.length, 0);
+
+    const live = makeTxn({ id: 'txn-002' });
+    mockFetchStrict({ getTransaction: live }, { getTransaction: null });
+
+    const found = await getTransactionOp(FAKE_TOKEN, { id: ' txn-002 ' });
+    assert.equal(found.id, 'txn-002');
+    assert.deepEqual(calls[0].body.variables, { id: 'txn-002' });
+
+    await assert.rejects(
+      () => getTransactionOp(FAKE_TOKEN, { id: 'txn-missing' }),
+      /Transaction txn-missing not found/
+    );
+    assert.equal(calls.length, 2);
+  });
+
+  it('executeGraphqlOp validates query, variables, operationName, and executes raw GraphQL', async () => {
+    mockFetchStrict();
+    class CustomBox { constructor() { this.a = 1; } }
+    const badCases = [
+      [null, /graphql must be a JSON object/i],
+      [[], /graphql must be a JSON object/i],
+      [new Date(), /graphql must be a JSON object/i],
+      [{}, /query must be a non-empty string/i],
+      [{ query: '' }, /query must be a non-empty string/i],
+      [{ query: '   ' }, /query must be a non-empty string/i],
+      [{ query: 123 }, /query must be a non-empty string/i],
+      [{ query: '{ x }', variables: null }, /variables must be a JSON object/i],
+      [{ query: '{ x }', variables: [] }, /variables must be a JSON object/i],
+      [{ query: '{ x }', variables: '{}' }, /variables must be a JSON object/i],
+      [{ query: '{ x }', variables: new Date() }, /variables must be a JSON object/i],
+      [{ query: '{ x }', variables: /abc/ }, /variables must be a JSON object/i],
+      [{ query: '{ x }', variables: new Map([['a', 1]]) }, /variables must be a JSON object/i],
+      [{ query: '{ x }', variables: new Set([1]) }, /variables must be a JSON object/i],
+      [{ query: '{ x }', variables: new Error('boom') }, /variables must be a JSON object/i],
+      [{ query: '{ x }', variables: new Number(5) }, /variables must be a JSON object/i],
+      [{ query: '{ x }', variables: new String('a') }, /variables must be a JSON object/i],
+      [{ query: '{ x }', variables: new Boolean(true) }, /variables must be a JSON object/i],
+      [{ query: '{ x }', variables: new CustomBox() }, /variables must be a JSON object/i],
+      [{ query: '{ x }', operationName: '' }, /operationName must be a non-empty string/i],
+      [{ query: '{ x }', operationName: '   ' }, /operationName must be a non-empty string/i],
+      [{ query: '{ x }', operationName: 42 }, /operationName must be a non-empty string/i],
+      [{ query: '{ x }', operationName: null }, /operationName must be a non-empty string/i],
+      [{ query: '{ x }', extra: true }, /Unknown graphql field/i],
+    ];
+    for (const [badArgs, pattern] of badCases) {
+      await assert.rejects(() => executeGraphqlOp(FAKE_TOKEN, badArgs), pattern);
+    }
+    assert.equal(calls.length, 0);
+
+    mockFetchStrict(
+      { categories: [{ id: 'cat-1' }] },
+      { getTransaction: { id: 't1' } },
+      { ok: true },
+    );
+
+    const res1 = await executeGraphqlOp(FAKE_TOKEN, { query: '{ categories { id } }' });
+    assert.deepEqual(res1, { categories: [{ id: 'cat-1' }] });
+    assert.deepEqual(calls[0].body, { query: '{ categories { id } }', variables: {} });
+    assert.equal('operationName' in calls[0].body, false);
+
+    const res2 = await executeGraphqlOp(FAKE_TOKEN, {
+      query: 'query GetTxn($id: UUID!) { getTransaction(id: $id) { id } }',
+      variables: { id: 't1' },
+      operationName: ' GetTxn ',
+    });
+    assert.deepEqual(res2, { getTransaction: { id: 't1' } });
+    assert.deepEqual(calls[1].body, {
+      query: 'query GetTxn($id: UUID!) { getTransaction(id: $id) { id } }',
+      variables: { id: 't1' },
+      operationName: 'GetTxn',
+    });
+
+    const nullProtoVars = Object.assign(Object.create(null), { k: 'v' });
+    const nullProtoArgs = Object.assign(Object.create(null), { query: '{ ok }', variables: nullProtoVars });
+    const res3 = await executeGraphqlOp(FAKE_TOKEN, nullProtoArgs);
+    assert.deepEqual(res3, { ok: true });
+    assert.deepEqual(calls[2].body, { query: '{ ok }', variables: { k: 'v' } });
+  });
+
+  it('rejects non-plain objects in refreshTransactionsOp and previewRuleOp with 0 fetch calls', async () => {
+    mockFetchStrict();
+    class CustomObj { constructor() { this.mode = 'recent'; } }
+    const nonPlain = [
+      new Date(),
+      /abc/,
+      new Map(),
+      new Set(),
+      new Error('err'),
+      new Number(5),
+      new String('a'),
+      new Boolean(true),
+      new CustomObj(),
+    ];
+    for (const val of nonPlain) {
+      await assert.rejects(() => refreshTransactionsOp(FAKE_TOKEN, val), /refresh options must be a JSON object/i);
+      await assert.rejects(() => previewRuleOp(FAKE_TOKEN, val), /preview_rule must be a JSON object/i);
+      await assert.rejects(() => previewRuleOp(FAKE_TOKEN, { amountCriteria: val }), /amountCriteria must be a JSON object/i);
+    }
+    assert.equal(calls.length, 0);
+  });
+
   it('updateTransactionOp enforces strict validation, verifies read-back, and handles read-back errors', async () => {
     mockFetchStrict(); // zero calls expected for validation failures
     await assert.rejects(() => updateTransactionOp(FAKE_TOKEN, null), /JSON object/i);
     await assert.rejects(() => updateTransactionOp(FAKE_TOKEN, { id: '' }), /id/i);
     await assert.rejects(() => updateTransactionOp(FAKE_TOKEN, { id: 'txn-002', date: '01/16/2026' }), /YYYY-MM-DD/);
+    await assert.rejects(() => updateTransactionOp(FAKE_TOKEN, { id: 'txn-002', date: '2026-02-30' }), /YYYY-MM-DD/);
     await assert.rejects(() => updateTransactionOp(FAKE_TOKEN, { id: 'txn-002' }), /No update fields/);
     await assert.rejects(() => updateTransactionOp(FAKE_TOKEN, { id: 'txn-002', category: 'cat-1' }), /Unknown update_transaction field/i);
     await assert.rejects(() => updateTransactionOp(FAKE_TOKEN, { id: 'txn-002', hideFromReports: 'false' }), /boolean/i);
@@ -321,6 +543,134 @@ describe('operations (live API with strict mocked fetch)', () => {
     assert.equal(deleted.deleted, true);
     assert.equal(deleted.apiDeletedField, false);
     assert.equal(calls.length, 5);
+  });
+
+  it('previewRuleOp validates criteria, pagination, rejects applyToExistingTransactions, and forwards clean rule payload', async () => {
+    mockFetchStrict();
+    await assert.rejects(() => previewRuleOp(FAKE_TOKEN, null), /preview_rule must be a JSON object/i);
+    await assert.rejects(() => previewRuleOp(FAKE_TOKEN, []), /preview_rule must be a JSON object/i);
+    await assert.rejects(() => previewRuleOp(FAKE_TOKEN, {}), /criteria field/i);
+    await assert.rejects(() => previewRuleOp(FAKE_TOKEN, { setCategoryAction: 'cat-1' }), /criteria field/i);
+    await assert.rejects(() => previewRuleOp(FAKE_TOKEN, { offset: 0, limit: 10 }), /criteria field/i);
+    await assert.rejects(() => previewRuleOp(FAKE_TOKEN, { merchantNameCriteria: [] }), /criteria field/i);
+    await assert.rejects(() => previewRuleOp(FAKE_TOKEN, { categoryIds: [], accountIds: [] }), /criteria field/i);
+    await assert.rejects(() => previewRuleOp(FAKE_TOKEN, {
+      merchantNameCriteria: [{ operator: 'eq', value: 'X' }],
+      applyToExistingTransactions: true,
+    }), /Unknown preview_rule field/i);
+    await assert.rejects(() => previewRuleOp(FAKE_TOKEN, {
+      merchantNameCriteria: [{ operator: 'eq', value: 'X' }],
+      applyToExistingTransactions: false,
+    }), /Unknown preview_rule field/i);
+    await assert.rejects(() => previewRuleOp(FAKE_TOKEN, {
+      id: 'r1',
+      merchantNameCriteria: [{ operator: 'eq', value: 'X' }],
+    }), /Unknown preview_rule field/i);
+    await assert.rejects(() => previewRuleOp(FAKE_TOKEN, {
+      merchantNameCriteria: [{ operator: 'eq', value: 'X' }],
+      bogus: 1,
+    }), /Unknown preview_rule field/i);
+    await assert.rejects(() => previewRuleOp(FAKE_TOKEN, {
+      merchantNameCriteria: [{ operator: 'regex', value: 'X' }],
+    }), /contains.*eq/i);
+    await assert.rejects(() => previewRuleOp(FAKE_TOKEN, {
+      merchantNameCriteria: [{ operator: 'eq', value: 'X' }],
+      setCategoryAction: { id: 'cat-1' },
+    }), /non-empty string/i);
+    for (const badOffset of [-1, 1.5, '0', null, NaN, Infinity]) {
+      await assert.rejects(() => previewRuleOp(FAKE_TOKEN, {
+        merchantNameCriteria: [{ operator: 'eq', value: 'X' }],
+        offset: badOffset,
+      }), /offset/i);
+    }
+    for (const badLimit of [0, -1, 101, 1.5, '30', null, NaN, Infinity]) {
+      await assert.rejects(() => previewRuleOp(FAKE_TOKEN, {
+        merchantNameCriteria: [{ operator: 'eq', value: 'X' }],
+        limit: badLimit,
+      }), /limit/i);
+    }
+    assert.equal(calls.length, 0);
+
+    // Criteria-only with defaults
+    mockFetchStrict(
+      { transactionRulePreview: { totalCount: 3, results: [] } },
+      { transactionRulePreview: { totalCount: 3, results: [] } },
+      { transactionRulePreview: { totalCount: 3, results: [] } },
+    );
+
+    const res1 = await previewRuleOp(FAKE_TOKEN, {
+      merchantNameCriteria: [{ operator: 'contains', value: 'Coffee' }],
+    });
+    assert.deepEqual(res1, { totalCount: 3, results: [] });
+    assert.deepEqual(calls[0].body.variables, {
+      rule: { merchantNameCriteria: [{ operator: 'contains', value: 'Coffee' }] },
+      offset: 0,
+      limit: 30,
+    });
+    assert.equal('offset' in calls[0].body.variables.rule, false);
+    assert.equal('limit' in calls[0].body.variables.rule, false);
+
+    // Criteria + actions + boundary offset/limit
+    await previewRuleOp(FAKE_TOKEN, {
+      merchantNameCriteria: [{ operator: 'eq', value: 'Acme' }],
+      setCategoryAction: 'cat-1',
+      offset: 0,
+      limit: 1,
+    });
+    assert.deepEqual(calls[1].body.variables, {
+      rule: {
+        merchantNameCriteria: [{ operator: 'eq', value: 'Acme' }],
+        setCategoryAction: 'cat-1',
+      },
+      offset: 0,
+      limit: 1,
+    });
+
+    await previewRuleOp(FAKE_TOKEN, {
+      categoryIds: ['cat-1'],
+      offset: 20,
+      limit: 100,
+    });
+    assert.deepEqual(calls[2].body.variables, {
+      rule: { categoryIds: ['cat-1'] },
+      offset: 20,
+      limit: 100,
+    });
+  });
+
+  it('ruleToWriteInput omits all 9 newly-selected read-only audit fields from getRules', () => {
+    const richRule = {
+      id: 'rule-99',
+      merchantNameCriteria: [{ operator: 'eq', value: 'Acme' }],
+      setCategoryAction: { id: 'cat-1', name: 'Shopping' },
+      accounts: [{ id: 'acct-1', displayName: 'Checking' }],
+      sendNotificationAction: true,
+      needsReviewByUserAction: { id: 'u1', displayName: 'Member' },
+      unassignNeedsReviewByUserAction: false,
+      linkGoalAction: { id: 'g1', name: 'Vacation' },
+      linkSavingsGoalAction: { id: 'sg1', name: 'Emergency' },
+      actionSetOwnerIsJoint: true,
+      actionSetOwner: { id: 'u1', displayName: 'Member' },
+      actionSetBusinessEntity: { id: 'be1', name: 'LLC' },
+    };
+    const writeShape = ruleToWriteInput(richRule);
+    assert.deepEqual(writeShape, {
+      merchantNameCriteria: [{ operator: 'eq', value: 'Acme' }],
+      setCategoryAction: 'cat-1',
+    });
+    for (const excluded of [
+      'accounts',
+      'sendNotificationAction',
+      'needsReviewByUserAction',
+      'unassignNeedsReviewByUserAction',
+      'linkGoalAction',
+      'linkSavingsGoalAction',
+      'actionSetOwnerIsJoint',
+      'actionSetOwner',
+      'actionSetBusinessEntity',
+    ]) {
+      assert.equal(excluded in writeShape, false, `ruleToWriteInput must not leak ${excluded}`);
+    }
   });
 
   it('budget ops reject invalid types/nulls/flex:"false" and verify writes accurately', async () => {

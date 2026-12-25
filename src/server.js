@@ -15,11 +15,15 @@ import {
   listTagsOp,
   queryTransactionsOp,
   refreshTransactionsOp,
+  getTagsOp,
+  getCategoriesOp,
+  getTransactionOp,
   updateTransactionOp,
   splitTransactionOp,
   createTagOp,
   setTransactionTagsOp,
   listRulesOp,
+  previewRuleOp,
   createRuleOp,
   updateRuleOp,
   deleteRuleOp,
@@ -31,7 +35,7 @@ import {
 } from './operations.js';
 
 export const SERVER_NAME = 'monarch-money';
-export const SERVER_VERSION = '0.9.0';
+export const SERVER_VERSION = '0.10.0';
 
 /**
  * Standard suffix for write tool descriptions (rules/tags — writes whose
@@ -59,9 +63,9 @@ const VERIFIED_WRITE_WARNING =
   'refresh_transactions is run.';
 
 /**
- * Wrap a write tool handler: loads the token, runs the mutation, and
- * formats success/error as MCP tool results. Never includes the token
- * in error output.
+ * Wrap a live Monarch API tool handler (read or write): loads the token, runs
+ * the operation, and formats success/error as MCP tool results. Never includes
+ * credentials in error output.
  */
 function writeHandler(fn) {
   return async (args) => {
@@ -96,9 +100,10 @@ export function createServer() {
         'Monarch Money personal finance server backed by a local SQLite mirror, ' +
         'with write tools that mutate the live Monarch account.\n\n' +
         'RESOURCES vs TOOLS:\n' +
-        '- For lists of accounts, categories, or tags → read the monarch:// resource (fast, pre-computed)\n' +
+        '- For lists of accounts, categories (used in mirror), or tag names → read the monarch:// resource (fast, pre-computed from local SQLite)\n' +
+        '- For live Monarch reference/detail reads (all tags with IDs, all categories incl. unused, single transaction details, rule match preview) → use get_tags, get_categories, get_transaction, preview_rule\n' +
         '- For filtered/aggregated transaction queries → use query_transactions tool with SQL\n' +
-        '- To update the local mirror from the live API → use refresh_transactions tool\n\n' +
+        '- To update the local mirror from the live API → use refresh_transactions tool (supports mode="recent"|"full", or narrow recent fetches with since or months)\n\n' +
         'WRITE TOOLS (update_transaction, split_transaction, create_tag, set_transaction_tags, ' +
         'create_rule, update_rule, delete_rule, set_budget_amount, review_recurring_stream, ' +
         'mark_stream_not_recurring) mutate the user\'s REAL Monarch account. ' +
@@ -122,8 +127,10 @@ export function createServer() {
         'dismisses, or corrects a stream and mark_stream_not_recurring removes a stream — ' +
         'both self-verify. Streams are not mirrored; the mirror only has the derived ' +
         'per-transaction is_recurring flag. ' +
-        'Transaction/category/tag IDs come from the local mirror (query_transactions and ' +
-        'monarch:// resources); rule IDs come from list_rules.\n\n' +
+        'Transaction IDs come from query_transactions or get_transaction; tag IDs come from ' +
+        'get_tags (monarch://tags only lists tag names); all category IDs (including unused ' +
+        'categories) come from get_categories; rule IDs come from list_rules (use preview_rule ' +
+        'to test criteria before create_rule).\n\n' +
         'The transactions table has columns: id, amount, date, merchant_name, plaid_name, ' +
         'category_name, category_group, category_type, account_name, notes, tags, ' +
         'is_split, parent_id, pending, is_recurring. ' +
@@ -228,31 +235,77 @@ function registerTools(server) {
     {
       description: 'Refresh the local transaction database by fetching from the Monarch Money API. ' +
         'Requires valid auth credentials (MONARCH_TOKEN / MONARCH_COOKIE env var or ~/.monarch-token file). ' +
-        'Use "recent" for last 3 months (fast) or "full" for complete history (slow).',
+        'Use mode="recent" for last 3 months (fast, default), mode="full" for complete history (slow), ' +
+        'or narrow a recent fetch with either since (YYYY-MM-DD) or months (integer 1..1200). ' +
+        'since and months cannot be combined with each other or with mode="full".',
       inputSchema: z.object({
         mode: z.enum(['recent', 'full']).default('recent')
-          .describe('recent = last 3 months, full = all history'),
-      }),
+          .describe('recent = partial refresh (default last 3 months), full = all history'),
+        since: z.string()
+          .regex(/^\d{4}-\d{2}-\d{2}$/, 'since must be in YYYY-MM-DD format')
+          .optional()
+          .describe('Fetch transactions on or after this date (YYYY-MM-DD); cannot combine with mode="full" or months'),
+        months: z.number().int().min(1).max(1200).optional()
+          .describe('Fetch transactions from the last N months (integer 1..1200); cannot combine with mode="full" or since'),
+      }).strict(),
     },
-    async ({ mode }) => {
-      try {
-        const token = loadToken();
-        const result = await refreshTransactionsOp(token, { mode });
-        return {
-          content: [{ type: 'text', text: JSON.stringify(result) }],
-        };
-      } catch (err) {
-        return {
-          isError: true,
-          content: [{ type: 'text', text: err.message }],
-        };
-      }
-    }
+    writeHandler(async (token, args) => {
+      return refreshTransactionsOp(token, args);
+    })
   );
 
+  registerLiveReadTools(server);
   registerWriteTools(server);
   registerBudgetTools(server);
   registerRecurringTools(server);
+}
+
+// ─── Live read tools (live Monarch API, read-only) ──────────────────────
+
+function registerLiveReadTools(server) {
+
+  server.registerTool(
+    'get_tags',
+    {
+      description: 'Fetch all household transaction tags from the live Monarch API, including ' +
+        'tag IDs, names, colors, and sort order (includes tags with zero transactions). ' +
+        'Read-only. Use this — not monarch://tags, which only lists tag names in the local mirror — ' +
+        'to look up tag IDs for set_transaction_tags, create_rule, or update_rule.',
+      inputSchema: z.object({}),
+    },
+    writeHandler(async (token) => {
+      return getTagsOp(token);
+    })
+  );
+
+  server.registerTool(
+    'get_categories',
+    {
+      description: 'Fetch all Monarch transaction categories from the live API, including ' +
+        'category IDs, names, and parent groups (id, name, type). Read-only. Unlike ' +
+        'monarch://categories (which only shows categories with transactions in the local mirror), ' +
+        'this includes unused categories.',
+      inputSchema: z.object({}),
+    },
+    writeHandler(async (token) => {
+      return getCategoriesOp(token);
+    })
+  );
+
+  server.registerTool(
+    'get_transaction',
+    {
+      description: 'Fetch a single Monarch transaction by ID from the live API, including full ' +
+        'category/group, merchant, account, tags, original transaction link, and split child ' +
+        'transactions. Read-only. Errors if the transaction ID is not found.',
+      inputSchema: z.object({
+        id: z.string().describe('Monarch transaction ID (UUID)'),
+      }),
+    },
+    writeHandler(async (token, { id }) => {
+      return getTransactionOp(token, { id });
+    })
+  );
 }
 
 // ─── Recurring tools (live API; the mirror has only the per-txn is_recurring flag) ─
@@ -377,7 +430,7 @@ function registerBudgetTools(server) {
         amount: z.number().describe('Planned amount in dollars (positive-spend convention)'),
         month: z.string().describe('Budget month, YYYY-MM or YYYY-MM-DD'),
         categoryId: z.string().optional()
-          .describe('Category ID to budget (see monarch://categories or get_budget)'),
+          .describe('Category ID to budget (see get_categories, monarch://categories, or get_budget)'),
         categoryGroupId: z.string().optional()
           .describe('Category group ID — only for groups with groupLevelBudgetingEnabled'),
         flex: z.boolean().optional()
@@ -405,7 +458,7 @@ function registerWriteTools(server) {
       inputSchema: z.object({
         id: z.string().describe('Monarch transaction ID (UUID)'),
         categoryId: z.string().optional()
-          .describe('Category ID to assign (see monarch://categories)'),
+          .describe('Category ID to assign (see get_categories or monarch://categories)'),
         merchantName: z.string().optional()
           .describe('New merchant/display name for the transaction'),
         notes: z.string().optional().describe('Notes text (replaces existing notes)'),
@@ -471,7 +524,7 @@ function registerWriteTools(server) {
       inputSchema: z.object({
         transactionId: z.string().describe('Monarch transaction ID (UUID)'),
         tagIds: z.array(z.string())
-          .describe('Complete replacement list of tag IDs (see monarch://tags for names; create_tag returns IDs)'),
+          .describe('Complete replacement list of tag IDs (call get_tags for existing tag IDs; create_tag returns IDs for new tags)'),
       }),
     },
     writeHandler(async (token, args) => {
@@ -487,10 +540,10 @@ function registerWriteTools(server) {
 const ruleCriteriaSchema = z.object({
   operator: z.enum(['contains', 'eq']),
   value: z.string(),
-});
+}).strict();
 
-/** Shared criteria + action fields for create_rule / update_rule. */
-const ruleFieldsSchema = {
+/** Criteria + action fields shared by preview_rule, create_rule, and update_rule. */
+const ruleBaseFieldsSchema = {
   // Filter criteria
   merchantNameCriteria: z.array(ruleCriteriaSchema).optional()
     .describe('Match on merchant display name'),
@@ -500,9 +553,9 @@ const ruleFieldsSchema = {
     operator: z.enum(['eq', 'gt', 'lt', 'between']),
     isExpense: z.boolean(),
     value: z.number().nullable().optional(),
-    valueRange: z.object({ lower: z.number(), upper: z.number() }).nullable().optional()
+    valueRange: z.object({ lower: z.number(), upper: z.number() }).strict().nullable().optional()
       .describe('Required when operator is "between"'),
-  }).optional(),
+  }).strict().optional(),
   categoryIds: z.array(z.string()).optional()
     .describe('Only apply to transactions currently in these categories'),
   accountIds: z.array(z.string()).optional()
@@ -524,8 +577,13 @@ const ruleFieldsSchema = {
       tags: z.array(z.string()).nullable().optional(),
       hideFromReports: z.boolean().optional(),
       reviewStatus: z.string().nullable().optional(),
-    })),
-  }).optional(),
+    }).strict()),
+  }).strict().optional(),
+};
+
+/** Full rule fields for create_rule / update_rule (adds retroactive application). */
+const ruleFieldsSchema = {
+  ...ruleBaseFieldsSchema,
   applyToExistingTransactions: z.boolean().optional()
     .describe('Apply the rule retroactively to existing transactions'),
 };
@@ -542,6 +600,28 @@ function registerRuleTools(server) {
     },
     writeHandler(async (token) => {
       return listRulesOp(token);
+    })
+  );
+
+  server.registerTool(
+    'preview_rule',
+    {
+      description: 'Preview which Monarch transactions match a proposed TransactionRuleV2 against ' +
+        'the live API, along with the simulated category, merchant, tag, hide, and split changes. ' +
+        'Read-only — does not create or modify any rule or transaction. Requires at least one ' +
+        'criteria field; action fields are optional (criteria-only previews return match counts ' +
+        'and matching transactions). Supports offset (default 0) and limit (1..100, default 30) ' +
+        'pagination.',
+      inputSchema: z.object({
+        ...ruleBaseFieldsSchema,
+        offset: z.number().int().min(0).optional()
+          .describe('Pagination offset for matching preview rows (integer >= 0, default 0)'),
+        limit: z.number().int().min(1).max(100).optional()
+          .describe('Maximum preview rows to return (integer 1..100, default 30)'),
+      }).strict(),
+    },
+    writeHandler(async (token, args) => {
+      return previewRuleOp(token, args);
     })
   );
 
@@ -571,10 +651,10 @@ function registerRuleTools(server) {
         'rule ID does not exist. Provided fields REPLACE the current value wholesale (e.g. ' +
         'addTagsAction replaces the full tag-action list); providing merchantNameCriteria or ' +
         'originalStatementCriteria also replaces any legacy merchantCriteria on the rule. ' +
-        'Not preserved across updates (rare; not returned by list_rules): goal-link, ' +
-        'business-entity, notification, and needs-review-by-user actions. The API returns no ' +
-        'rule entity on success — the result echoes the merged input actually sent; call ' +
-        'list_rules to confirm.' +
+        'Not preserved across updates (returned by list_rules, but write shapes unverified): ' +
+        'goal-link, business-entity, owner, notification, and needs-review-by-user actions. The ' +
+        'API returns no rule entity on success — the result echoes the merged input actually ' +
+        'sent; call list_rules to confirm.' +
         WRITE_WARNING,
       inputSchema: z.object({
         id: z.string().describe('Rule ID (from list_rules)'),

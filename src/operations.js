@@ -7,7 +7,7 @@
  * @modelcontextprotocol/sdk or zod when running the CLI standalone.
  */
 
-import { queryDb, getSchema } from './db.js';
+import { queryDb, getSchema, getStats } from './db.js';
 import { refreshDb } from './refresh.js';
 import * as api from './api.js';
 import {
@@ -18,6 +18,7 @@ import {
 } from './mirror.js';
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const MAX_REFRESH_MONTHS = 1200; // 100 years; prevents Date overflow / negative ISO years
 const CRITERIA_OPERATORS = new Set(['contains', 'eq']);
 const AMOUNT_OPERATORS = new Set(['eq', 'gt', 'lt', 'between']);
 const REVIEW_STATUS_ACTIONS = new Set(['reviewed', 'needs_review']);
@@ -27,6 +28,14 @@ const SPLIT_AMOUNT_TYPES = new Set(['PERCENTAGE', 'ABSOLUTE']);
 
 function assertPlainObject(value, label = 'input') {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`${label} must be a JSON object.`);
+  }
+  const proto = Object.getPrototypeOf(value);
+  const isPlain =
+    proto === null ||
+    proto === Object.prototype ||
+    (Object.prototype.toString.call(value) === '[object Object]' && Object.getPrototypeOf(proto) === null);
+  if (!isPlain) {
     throw new Error(`${label} must be a JSON object.`);
   }
 }
@@ -75,9 +84,35 @@ function assertOptionalFiniteNumber(value, fieldName) {
   }
 }
 
+function assertSafeInteger(value, fieldName, { min, max } = {}) {
+  if (
+    typeof value !== 'number' ||
+    !Number.isSafeInteger(value) ||
+    (min !== undefined && value < min) ||
+    (max !== undefined && value > max)
+  ) {
+    if (min !== undefined && max !== undefined) {
+      throw new Error(`${fieldName} must be an integer between ${min} and ${max}.`);
+    }
+    if (min !== undefined) {
+      throw new Error(`${fieldName} must be an integer >= ${min}.`);
+    }
+    throw new Error(`${fieldName} must be an integer.`);
+  }
+}
+
 function assertDateString(value, fieldName, message) {
   if (typeof value !== 'string' || !DATE_RE.test(value)) {
     throw new Error(message ?? `${fieldName} must be YYYY-MM-DD`);
+  }
+  const [y, m, d] = value.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (
+    dt.getUTCFullYear() !== y ||
+    dt.getUTCMonth() !== m - 1 ||
+    dt.getUTCDate() !== d
+  ) {
+    throw new Error(message ?? `${fieldName} must be a valid calendar date (YYYY-MM-DD)`);
   }
 }
 
@@ -94,6 +129,10 @@ function assertStringArray(value, fieldName) {
 
 export function getSchemaOp(dbPath) {
   return getSchema(dbPath);
+}
+
+export function getStatsOp(dbPath) {
+  return getStats(dbPath);
 }
 
 export function listAccountsOp(dbPath) {
@@ -141,12 +180,70 @@ export function queryTransactionsOp(sql, dbPath) {
 
 export async function refreshTransactionsOp(token, options = {}) {
   assertPlainObject(options, 'refresh options');
-  assertKnownKeys(options, ['mode', 'onBatch', 'dataDir'], 'refresh');
-  const { mode = 'recent', onBatch, dataDir } = options;
+  assertKnownKeys(options, ['mode', 'since', 'months', 'onBatch', 'dataDir'], 'refresh');
+  const { mode = 'recent', since, months, onBatch, dataDir } = options;
+
   if (mode !== 'recent' && mode !== 'full') {
     throw new Error(`Invalid refresh mode "${mode}" — use "recent" or "full".`);
   }
-  return refreshDb(token, { mode, onBatch, dataDir });
+  if (since !== undefined) {
+    assertDateString(since, 'since');
+  }
+  if (months !== undefined) {
+    assertSafeInteger(months, 'months', { min: 1, max: MAX_REFRESH_MONTHS });
+  }
+  if (since !== undefined && months !== undefined) {
+    throw new Error('Cannot combine since and months — provide one or the other.');
+  }
+  if (mode === 'full' && (since !== undefined || months !== undefined)) {
+    throw new Error('Cannot combine mode "full" with since or months.');
+  }
+  if (onBatch !== undefined && typeof onBatch !== 'function') {
+    throw new Error('onBatch must be a function.');
+  }
+  assertOptionalNonEmptyString(dataDir, 'dataDir');
+
+  const refreshOpts = { mode };
+  if (since !== undefined) refreshOpts.since = since;
+  if (months !== undefined) refreshOpts.months = months;
+  if (onBatch !== undefined) refreshOpts.onBatch = onBatch;
+  if (dataDir !== undefined) refreshOpts.dataDir = dataDir;
+  return refreshDb(token, refreshOpts);
+}
+
+// ─── Live read operations (auth required) ───────────────────────────────
+
+export async function getTagsOp(token) {
+  return api.getTags(token);
+}
+
+export async function getCategoriesOp(token) {
+  return api.getCategories(token);
+}
+
+export async function getTransactionOp(token, args = {}) {
+  assertPlainObject(args, 'get_transaction');
+  assertKnownKeys(args, ['id'], 'get_transaction');
+  assertNonEmptyString(args.id, 'id');
+  const id = args.id.trim();
+  const txn = await api.getTransaction(token, id);
+  if (!txn) {
+    throw new Error(`Transaction ${id} not found`);
+  }
+  return txn;
+}
+
+export async function executeGraphqlOp(token, args = {}) {
+  assertPlainObject(args, 'graphql');
+  assertKnownKeys(args, ['query', 'variables', 'operationName'], 'graphql');
+  const { query, variables, operationName } = args;
+  assertNonEmptyString(query, 'query');
+  if (variables !== undefined) {
+    assertPlainObject(variables, 'variables');
+  }
+  assertOptionalNonEmptyString(operationName, 'operationName');
+  const cleanOpName = operationName !== undefined ? operationName.trim() : undefined;
+  return api.graphqlRequest(token, query, variables ?? {}, cleanOpName);
 }
 
 // ─── Transaction write operations (self-verifying + mirror sync) ────────
@@ -419,15 +516,20 @@ function validateSplitTransactionsAction(action) {
  * Mirrors `ruleFieldsSchema` in src/server.js so CLI and MCP enforce the same
  * runtime contract.
  */
-export function pickRuleInput(args, { allowId = false } = {}) {
-  assertPlainObject(args, allowId ? 'update_rule' : 'create_rule');
+export function pickRuleInput(
+  args,
+  { allowId = false, allowApplyToExisting = true, extraAllowedKeys = [], label } = {}
+) {
+  const opLabel = label ?? (allowId ? 'update_rule' : 'create_rule');
+  assertPlainObject(args, opLabel);
   const allowed = [
     ...RULE_CRITERIA_KEYS,
     ...RULE_ACTION_KEYS,
-    'applyToExistingTransactions',
+    ...(allowApplyToExisting ? ['applyToExistingTransactions'] : []),
     ...(allowId ? ['id'] : []),
+    ...extraAllowedKeys,
   ];
-  assertKnownKeys(args, allowed, allowId ? 'update_rule' : 'create_rule');
+  assertKnownKeys(args, allowed, opLabel);
 
   const input = {};
   if (args.merchantNameCriteria !== undefined) {
@@ -472,7 +574,7 @@ export function pickRuleInput(args, { allowId = false } = {}) {
   if (args.splitTransactionsAction !== undefined) {
     input.splitTransactionsAction = validateSplitTransactionsAction(args.splitTransactionsAction);
   }
-  if (args.applyToExistingTransactions !== undefined) {
+  if (allowApplyToExisting && args.applyToExistingTransactions !== undefined) {
     assertOptionalBoolean(args.applyToExistingTransactions, 'applyToExistingTransactions');
     input.applyToExistingTransactions = args.applyToExistingTransactions;
   }
@@ -488,7 +590,7 @@ export function pickRuleInput(args, { allowId = false } = {}) {
  * only criteria + applyToExistingTransactions returned success but changed
  * nothing), so every update must resend the complete rule.
  *
- * Read → write conversions (per docs/api-reference.md, HAR-validated):
+ * Read → write conversions (HAR-validated):
  * - setCategoryAction  { id, name }        → category ID string
  * - setMerchantAction  { id, name }        → merchant NAME string (the API
  *   creates a new merchant for unknown names, so reuse the name exactly)
@@ -498,8 +600,8 @@ export function pickRuleInput(args, { allowId = false } = {}) {
  *   merchantCriteriaUseOriginalStatement) read and write in the same shape.
  * - splitTransactionsAction's read selection matches its write shape.
  *
- * NOT round-tripped (not in the getRules selection; write shape unverified):
- * goal-link, business-entity, notification, and needs-review-by-user actions.
+ * NOT round-tripped (selected by getRules for auditing; write shape unverified):
+ * goal-link, business-entity, owner, notification, and needs-review-by-user actions.
  */
 export function ruleToWriteInput(rule) {
   const input = {};
@@ -531,6 +633,31 @@ export function ruleToWriteInput(rule) {
 
 export async function listRulesOp(token) {
   return api.getRules(token);
+}
+
+export async function previewRuleOp(token, args = {}) {
+  const rule = pickRuleInput(args, {
+    allowId: false,
+    allowApplyToExisting: false,
+    extraAllowedKeys: ['offset', 'limit'],
+    label: 'preview_rule',
+  });
+
+  const { offset = 0, limit = 30 } = args;
+  assertSafeInteger(offset, 'offset', { min: 0 });
+  assertSafeInteger(limit, 'limit', { min: 1, max: 100 });
+
+  const hasCriteria = RULE_CRITERIA_KEYS.some(k => {
+    const v = rule[k];
+    return Array.isArray(v) ? v.length > 0 : v !== undefined;
+  });
+  if (!hasCriteria) {
+    throw new Error(
+      'At least one criteria field is required: merchantNameCriteria, originalStatementCriteria, amountCriteria, categoryIds, or accountIds.'
+    );
+  }
+
+  return api.previewRule(token, rule, { offset, limit });
 }
 
 export async function createRuleOp(token, args = {}) {

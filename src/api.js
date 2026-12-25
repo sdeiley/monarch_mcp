@@ -1,12 +1,11 @@
 /**
- * Monarch Money GraphQL write client.
+ * Monarch Money GraphQL client (live reads and mutations).
  *
- * All functions here hit the LIVE Monarch API and mutate the user's real
- * account. After any successful write, the local SQLite mirror is stale for
- * the affected transaction(s) until refresh_transactions is run.
+ * All functions here hit the LIVE Monarch API. Write mutations modify the
+ * user's real account; after any successful write, the local SQLite mirror
+ * is stale for the affected transaction(s) until synced or refreshed.
  *
- * Operations and payload shapes are ported from the HAR-validated reference
- * in the monarch_chrome_extension repo (docs/api-reference.md).
+ * Operations and payload shapes are derived from HAR captures of the Monarch web app.
  *
  * Security: never log or include the auth token in error messages.
  */
@@ -35,16 +34,22 @@ const TRANSACTION_FIELDS = `
 
 /**
  * Execute a GraphQL request against the Monarch API.
- * @param {string} token - Monarch auth token
+ * @param {string|object} token - Monarch auth token or cookie auth object
  * @param {string} query - GraphQL query/mutation document
- * @param {object} [variables]
+ * @param {object} [variables={}]
+ * @param {string} [operationName] - Optional GraphQL operation name
  * @returns {Promise<object>} The `data` field of the GraphQL response
  */
-export async function graphqlRequest(token, query, variables = {}) {
+export async function graphqlRequest(token, query, variables = {}, operationName) {
+  const payload = { query, variables: variables ?? {} };
+  if (typeof operationName === 'string' && operationName.trim() !== '') {
+    payload.operationName = operationName.trim();
+  }
+
   const resp = await fetch(API_URL, {
     method: 'POST',
     headers: buildAuthHeaders(token),
-    body: JSON.stringify({ query, variables }),
+    body: JSON.stringify(payload),
   });
 
   if (!resp.ok) {
@@ -57,12 +62,12 @@ export async function graphqlRequest(token, query, variables = {}) {
 
   const json = await resp.json();
 
-  if (json.errors && json.errors.length > 0) {
+  if (json?.errors && json.errors.length > 0) {
     throw new Error(
       `Monarch GraphQL error: ${json.errors.map(e => e.message).join('; ')}`
     );
   }
-  if (!json.data) {
+  if (!json?.data) {
     throw new Error('Monarch GraphQL response missing data field');
   }
 
@@ -108,7 +113,7 @@ export async function getTransaction(token, id) {
       }
     }
   `, { id });
-  return data.getTransaction;
+  return data.getTransaction ?? null;
 }
 
 /** Fetch all household transaction tags. */
@@ -116,7 +121,18 @@ export async function getTags(token) {
   const data = await graphqlRequest(token, `{
     householdTransactionTags { id name color order }
   }`);
-  return data.householdTransactionTags;
+  return data.householdTransactionTags ?? [];
+}
+
+/** Fetch all household categories (including categories with zero transactions). */
+export async function getCategories(token) {
+  const data = await graphqlRequest(token, `{
+    categories {
+      id name
+      group { id name type }
+    }
+  }`);
+  return data.categories ?? [];
 }
 
 /** Fetch all transaction rules (TransactionRuleV2). */
@@ -130,11 +146,20 @@ export async function getRules(token) {
       amountCriteria { operator isExpense value valueRange { lower upper } }
       categoryIds accountIds
       categories { id name }
+      accounts { id displayName }
       setCategoryAction { id name }
       setMerchantAction { id name }
       addTagsAction { id name color }
       reviewStatusAction
       setHideFromReportsAction
+      sendNotificationAction
+      needsReviewByUserAction { id displayName }
+      unassignNeedsReviewByUserAction
+      linkGoalAction { id name }
+      linkSavingsGoalAction { id name }
+      actionSetOwnerIsJoint
+      actionSetOwner { id displayName }
+      actionSetBusinessEntity { id name }
       splitTransactionsAction {
         amountType
         splitsInfo {
@@ -146,7 +171,40 @@ export async function getRules(token) {
       recentApplicationCount lastAppliedAt
     }
   }`);
-  return data.transactionRules;
+  return data.transactionRules ?? [];
+}
+
+/**
+ * Preview which existing transactions a candidate rule would match (and what
+ * changes it would apply), without creating or saving the rule.
+ * @param {string|object} token
+ * @param {object} rule - TransactionRulePreviewInput (criteria + optional actions)
+ * @param {object} [options]
+ * @param {number} [options.offset=0]
+ * @param {number} [options.limit=30]
+ * @returns {Promise<{totalCount: number, results: object[]}>}
+ */
+export async function previewRule(token, rule, options = {}) {
+  const offset = options?.offset ?? 0;
+  const limit = options?.limit ?? 30;
+  const data = await graphqlRequest(token, `
+    query Common_PreviewTransactionRule($rule: TransactionRulePreviewInput!, $offset: Int, $limit: Int) {
+      transactionRulePreview(input: $rule) {
+        totalCount
+        results(offset: $offset, limit: $limit) {
+          newName newSplitTransactions newHideFromReports
+          newCategory { id icon name }
+          newTags { id name color order }
+          transaction {
+            id date amount
+            merchant { id name }
+            category { id name icon }
+          }
+        }
+      }
+    }
+  `, { rule, offset, limit });
+  return data.transactionRulePreview ?? { totalCount: 0, results: [] };
 }
 
 // ─── Transaction mutations ───────────────────────────────────────────────

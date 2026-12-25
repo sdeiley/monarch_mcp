@@ -1,5 +1,6 @@
-import { describe, it, before } from 'node:test';
+import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
@@ -23,13 +24,18 @@ describe('MCP Server module', () => {
   it('server has the expected name and version', async () => {
     const { SERVER_NAME, SERVER_VERSION } = await import('../src/server.js');
     assert.equal(SERVER_NAME, 'monarch-money');
-    assert.equal(SERVER_VERSION, '0.9.0');
+    assert.equal(SERVER_VERSION, '0.10.0');
   });
 });
 
 describe('MCP stdio entry point', () => {
-  it('bin/stdio.js exists and is importable', async () => {
+  it('bin/stdio.js exists, is importable, and uses a harness-neutral header comment', async () => {
     const mod = await import('../src/bin/stdio.js');
     assert.equal(typeof mod.main, 'function');
+
+    const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'bin', 'stdio.js'), 'utf8');
+    const header = src.slice(0, src.indexOf('*/') + 2);
+    assert.match(header, /Monarch MCP Server — stdio transport entry point\./);
+    assert.doesNotMatch(header, /Used by .* CLI/i);
   });
 });

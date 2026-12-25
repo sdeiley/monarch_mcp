@@ -41,10 +41,11 @@ describe('MCP Resources registration', () => {
     assert.equal(result.resources.length, 4, 'should have exactly 4 resources');
   });
 
-  it('does not expose the recommendation queue (moved to the extension repo\'s queue MCP)', async () => {
+  it('does not expose deprecated recommendation queue or stats resources', async () => {
     const result = await client.listResources();
     const uris = result.resources.map(r => r.uri);
     assert.ok(!uris.includes('monarch://queue/stats'), 'queue stats must not be registered');
+    assert.ok(!uris.includes('monarch://stats'), 'stats must not be registered as an MCP resource');
   });
 
   it('each resource has a description and mimeType', async () => {

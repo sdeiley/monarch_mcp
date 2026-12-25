@@ -60,6 +60,37 @@ describe('fetchTransactions', () => {
     assert.equal(result.mode, 'full');
   });
 
+  it('defaults null mode and null months to 3-month recent lookback', async () => {
+    let capturedBody;
+    globalThis.fetch = (url, opts) => {
+      capturedBody = JSON.parse(opts.body);
+      return Promise.resolve({
+        ok: true,
+        json: () => Promise.resolve({
+          data: { allTransactions: { totalCount: 0, results: [] } },
+        }),
+      });
+    };
+
+    const before3 = new Date();
+    before3.setMonth(before3.getMonth() - 3);
+    const before3Str = before3.toISOString().split('T')[0];
+
+    const result = await fetchTransactions({ token: 'test-token', mode: null, months: null });
+
+    const after3 = new Date();
+    after3.setMonth(after3.getMonth() - 3);
+    const after3Str = after3.toISOString().split('T')[0];
+
+    const todayStr = new Date().toISOString().split('T')[0];
+    assert.notEqual(capturedBody.variables.filters.startDate, todayStr);
+    assert.ok(
+      capturedBody.variables.filters.startDate >= before3Str &&
+      capturedBody.variables.filters.startDate <= after3Str
+    );
+    assert.equal(result.mode, 'partial');
+  });
+
   it('paginates when totalCount exceeds batch size', async () => {
     let callCount = 0;
     globalThis.fetch = () => {
