@@ -16,16 +16,22 @@ import { resolveDataDir } from '../config.js';
 import { loadToken, tokenStatus } from '../token.js';
 import {
   getSchemaOp,
+  getStatsOp,
   listAccountsOp,
   listCategoriesOp,
   listTagsOp,
   queryTransactionsOp,
   refreshTransactionsOp,
+  getTagsOp,
+  getCategoriesOp,
+  getTransactionOp,
+  executeGraphqlOp,
   updateTransactionOp,
   splitTransactionOp,
   createTagOp,
   setTransactionTagsOp,
   listRulesOp,
+  previewRuleOp,
   createRuleOp,
   updateRuleOp,
   deleteRuleOp,
@@ -50,16 +56,21 @@ Setup & Server:
 
 Local SQLite Reads (no auth required):
   schema                                   Show database schema and metadata
+  stats                                    Show database summary statistics
   accounts                                 List accounts with transaction counts
-  categories                               List categories with group and type
-  tags                                     List deduplicated, sorted tag names
+  categories                               List categories in local DB with group and type
+  tags                                     List deduplicated tag names in local DB (for IDs: get-tags)
   query <sql> | --json '{"sql":"..."}'     Run read-only SQL (alias: query-transactions)
 
 Live API Reads (auth required):
-  refresh [--full | --mode <recent|full>] [--json ['{"mode":"..."}']]
+  refresh [--full | --mode <recent|full> | --months <N> | --since <YYYY-MM-DD>] [--json ['{...}']]
                                            Refresh local DB (plain text unless --json;
                                            alias refresh-transactions always outputs JSON)
+  get-tags [--json '{}']                   List all household tags with IDs (incl. unused)
+  get-categories [--json '{}']             List all categories with IDs and groups (incl. unused)
+  get-transaction <id>                     Fetch a single transaction by ID (alias: transaction; or --json '<obj>')
   list-rules [--json '{}']                 List all transaction rules (alias: rules)
+  preview-rule <json>                      Preview transactions matching rule criteria (or --json '<obj>')
   get-budget [start] [end]                 Get monthly budget (alias: budget)
                                            Flags: --start[-month], --end[-month], --json '<obj>'
   get-recurring [startDate] [endDate]      Get recurring streams (alias: recurring)
@@ -84,6 +95,11 @@ Live API Writes (auth required; mutate the live Monarch account):
                                              [--day-of-month <d>] [--active <true|false>]
   mark-stream-not-recurring <streamId>     Remove a recurring stream (or --json '<obj>')
 
+Raw GraphQL (CLI-only, auth required — can execute queries or mutations):
+  graphql <query> [variablesJson]          Execute a raw GraphQL document against api.monarch.com
+                                           Flags: --file <path>, --variables|--vars <json>,
+                                             --operation-name <name>, --json '<obj>'
+
 Environment:
   MONARCH_COOKIE     Session Cookie header (with csrftoken) for refresh/live commands
   MONARCH_CSRF_TOKEN CSRF token override (required when using proxy-swapped cloud secrets)
@@ -92,6 +108,12 @@ Environment:
   NODE_USE_ENV_PROXY Set to 1 if routing outbound fetch() via HTTP_PROXY/HTTPS_PROXY`;
 
 const NEGATIVE_NUMBER_RE = /^-(?:\d+(?:\.\d*)?|\.\d+)$/;
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const MAX_REFRESH_MONTHS = 1200;
+const ALLOWED_REFRESH_CLI_KEYS = new Set(['mode', 'since', 'months']);
+const ALLOWED_GRAPHQL_KEYS = new Set(['query', 'variables', 'operationName']);
+const GRAPHQL_USAGE =
+  'graphql <query> [variablesJson] | --file <path> [--variables <json>] [--operation-name <name>] | --json \'<obj>\'';
 
 function writeJson(stdout, value) {
   stdout.write(JSON.stringify(value, null, 2) + '\n');
@@ -122,6 +144,24 @@ function parseFiniteNumber(raw, label) {
     throw new Error(`${label} must be a finite number (got "${raw}").`);
   }
   return value;
+}
+
+function parsePositiveInteger(raw, label) {
+  if (typeof raw !== 'string' || !/^\d+$/.test(raw.trim())) {
+    throw new Error(`${label} must be a positive integer (got "${raw}").`);
+  }
+  const value = Number(raw.trim());
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new Error(`${label} must be a positive integer (got "${raw}").`);
+  }
+  return value;
+}
+
+function isValidCalendarDate(value) {
+  if (typeof value !== 'string' || !DATE_RE.test(value)) return false;
+  const [y, m, d] = value.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
 }
 
 function parseBooleanFlag(raw, label) {
@@ -274,6 +314,8 @@ Next steps:
 function parseRefreshArgs(tokens, forceJsonOutput) {
   let fullFlag;
   let modeFlag;
+  let sinceFlag;
+  let monthsFlag;
   let jsonOutput = forceJsonOutput;
   let jsonInput;
 
@@ -301,10 +343,35 @@ function parseRefreshArgs(tokens, forceJsonOutput) {
       modeFlag = token.slice('--mode='.length);
       continue;
     }
+    if (token === '--since') {
+      if (i + 1 >= tokens.length || isFlagToken(tokens[i + 1])) {
+        throw new Error('Missing value for --since');
+      }
+      sinceFlag = tokens[++i];
+      continue;
+    }
+    if (token.startsWith('--since=')) {
+      sinceFlag = token.slice('--since='.length);
+      continue;
+    }
+    if (token === '--months') {
+      if (i + 1 >= tokens.length || isFlagToken(tokens[i + 1])) {
+        throw new Error('Missing value for --months');
+      }
+      monthsFlag = parsePositiveInteger(tokens[++i], '--months');
+      continue;
+    }
+    if (token.startsWith('--months=')) {
+      monthsFlag = parsePositiveInteger(token.slice('--months='.length), '--months');
+      continue;
+    }
     if (token === '--json') {
       jsonOutput = true;
       const next = tokens[i + 1];
       if (next !== undefined && !next.startsWith('-')) {
+        if (jsonInput !== undefined) {
+          throw new Error('Cannot specify --json payload more than once.');
+        }
         jsonInput = parseJsonObject(tokens[++i], '--json');
       }
       continue;
@@ -315,6 +382,9 @@ function parseRefreshArgs(tokens, forceJsonOutput) {
         const enabled = parseBooleanFlag(val, '--json');
         jsonOutput = forceJsonOutput || enabled;
       } else {
+        if (jsonInput !== undefined) {
+          throw new Error('Cannot specify --json payload more than once.');
+        }
         jsonOutput = true;
         jsonInput = parseJsonObject(val, '--json');
       }
@@ -327,8 +397,8 @@ function parseRefreshArgs(tokens, forceJsonOutput) {
   }
 
   if (jsonInput !== undefined) {
-    if (fullFlag !== undefined || modeFlag !== undefined) {
-      throw new Error('Cannot combine --json payload with --full or --mode.');
+    if (fullFlag !== undefined || modeFlag !== undefined || sinceFlag !== undefined || monthsFlag !== undefined) {
+      throw new Error('Cannot combine --json payload with --full, --mode, --since, or --months.');
     }
     return { help: false, input: jsonInput, jsonOutput };
   }
@@ -336,9 +406,100 @@ function parseRefreshArgs(tokens, forceJsonOutput) {
   if (fullFlag !== undefined && modeFlag !== undefined) {
     throw new Error('Cannot combine --full with --mode.');
   }
+  if (sinceFlag !== undefined && monthsFlag !== undefined) {
+    throw new Error('Cannot combine --since with --months.');
+  }
 
   const mode = modeFlag ?? (fullFlag ? 'full' : 'recent');
-  return { help: false, input: { mode }, jsonOutput };
+  if (mode === 'full' && (sinceFlag !== undefined || monthsFlag !== undefined)) {
+    throw new Error('Cannot combine --full / --mode full with --since or --months.');
+  }
+
+  const input = { mode };
+  if (sinceFlag !== undefined) input.since = sinceFlag;
+  if (monthsFlag !== undefined) input.months = monthsFlag;
+  return { help: false, input, jsonOutput };
+}
+
+function parseGraphqlArgs(tokens) {
+  const { flags, positionals, help } = parseArgs(tokens, {
+    valueFlags: ['--file', '--variables', '--vars', '--operation-name', '--json'],
+  });
+  if (help) return { help: true };
+
+  let input;
+  if (flags['--json'] !== undefined) {
+    assertOnlyJsonFlag(flags, positionals);
+    input = parseJsonObject(flags['--json'], '--json');
+  } else {
+    if (flags['--variables'] !== undefined && flags['--vars'] !== undefined) {
+      throw new Error('Conflicting flags: --variables, --vars.');
+    }
+    const varsFlagName = flags['--variables'] !== undefined
+      ? '--variables'
+      : (flags['--vars'] !== undefined ? '--vars' : null);
+
+    let query;
+    let variables;
+
+    if (flags['--file'] !== undefined) {
+      if (positionals.length > 0) {
+        throw new Error('Cannot combine --file with positional argument(s) (use --variables for variables).');
+      }
+      const filePath = flags['--file'];
+      if (filePath.trim() === '') {
+        throw new Error('--file path must be a non-empty string.');
+      }
+      try {
+        query = fs.readFileSync(filePath, 'utf8');
+      } catch (err) {
+        throw new Error(`Failed to read GraphQL query file "${filePath}": ${err.message}`);
+      }
+      if (varsFlagName) {
+        variables = parseJsonObject(flags[varsFlagName], varsFlagName);
+      }
+    } else {
+      if (positionals.length < 1 || positionals.length > 2) {
+        throw new Error(`Usage: ${GRAPHQL_USAGE}`);
+      }
+      if (positionals.length === 2 && varsFlagName) {
+        throw new Error(`Specify variables either as a positional argument or with ${varsFlagName}, not both.`);
+      }
+      query = positionals[0];
+      if (varsFlagName) {
+        variables = parseJsonObject(flags[varsFlagName], varsFlagName);
+      } else if (positionals.length === 2) {
+        variables = parseJsonObject(positionals[1], 'variables');
+      }
+    }
+
+    input = { query };
+    if (variables !== undefined) input.variables = variables;
+    if (flags['--operation-name'] !== undefined) input.operationName = flags['--operation-name'];
+  }
+
+  // Pre-validate before loading auth credentials (executeGraphqlOp remains authoritative).
+  const unknown = Object.keys(input).filter(k => !ALLOWED_GRAPHQL_KEYS.has(k));
+  if (unknown.length > 0) {
+    throw new Error(`Unknown graphql field(s): ${unknown.join(', ')}.`);
+  }
+  if (typeof input.query !== 'string' || input.query.trim() === '') {
+    throw new Error('query must be a non-empty string.');
+  }
+  if (
+    input.variables !== undefined &&
+    (!input.variables || typeof input.variables !== 'object' || Array.isArray(input.variables))
+  ) {
+    throw new Error('variables must be a JSON object.');
+  }
+  if (
+    input.operationName !== undefined &&
+    (typeof input.operationName !== 'string' || input.operationName.trim() === '')
+  ) {
+    throw new Error('operationName must be a non-empty string.');
+  }
+
+  return { help: false, input };
 }
 
 function resolveRangeInput(flags, positionals, { startFlags, endFlags, startKey, endKey, usage }) {
@@ -433,6 +594,15 @@ export async function runCli(argv = [], io = {}) {
         return 0;
       }
 
+      case 'stats': {
+        if (assertNoArgs(rest).help) {
+          stdout.write(HELP_TEXT + '\n');
+          return 0;
+        }
+        writeJson(stdout, getStatsOp());
+        return 0;
+      }
+
       case 'accounts': {
         if (assertNoArgs(rest).help) {
           stdout.write(HELP_TEXT + '\n');
@@ -494,18 +664,53 @@ export async function runCli(argv = [], io = {}) {
           return 0;
         }
         const { input, jsonOutput } = parsed;
-        if (input.mode !== undefined && input.mode !== 'recent' && input.mode !== 'full') {
-          throw new Error(`Invalid refresh mode "${input.mode}" — use "recent" or "full".`);
-        }
-        const unknown = Object.keys(input).filter(k => k !== 'mode');
+        const unknown = Object.keys(input).filter(k => !ALLOWED_REFRESH_CLI_KEYS.has(k));
         if (unknown.length > 0) {
           throw new Error(`Unknown refresh field(s): ${unknown.join(', ')}.`);
         }
+        if (input.mode !== undefined && input.mode !== 'recent' && input.mode !== 'full') {
+          throw new Error(`Invalid refresh mode "${input.mode}" — use "recent" or "full".`);
+        }
+        if (input.since !== undefined) {
+          if (typeof input.since !== 'string' || !DATE_RE.test(input.since)) {
+            throw new Error('since must be in YYYY-MM-DD format.');
+          }
+          if (!isValidCalendarDate(input.since)) {
+            throw new Error('since must be a valid calendar date (YYYY-MM-DD).');
+          }
+        }
+        if (input.months !== undefined) {
+          if (
+            typeof input.months !== 'number' ||
+            !Number.isSafeInteger(input.months) ||
+            input.months < 1 ||
+            input.months > MAX_REFRESH_MONTHS
+          ) {
+            throw new Error(`months must be an integer between 1 and ${MAX_REFRESH_MONTHS}.`);
+          }
+        }
         const mode = input.mode ?? 'recent';
+        if (input.since !== undefined && input.months !== undefined) {
+          throw new Error('Cannot combine since with months.');
+        }
+        if (mode === 'full' && (input.since !== undefined || input.months !== undefined)) {
+          throw new Error('Cannot combine mode "full" with since or months.');
+        }
+
         const token = loadToken();
-        stderr.write(mode === 'full' ? 'Fetching ALL transactions...\n' : 'Fetching recent transactions...\n');
+        if (mode === 'full') {
+          stderr.write('Fetching ALL transactions...\n');
+        } else if (input.since !== undefined) {
+          stderr.write(`Fetching transactions since ${input.since}...\n`);
+        } else if (input.months !== undefined) {
+          stderr.write(`Fetching transactions from the last ${input.months} month${input.months === 1 ? '' : 's'}...\n`);
+        } else {
+          stderr.write('Fetching recent transactions...\n');
+        }
         const result = await refreshTransactionsOp(token, {
           mode,
+          ...(input.since !== undefined ? { since: input.since } : {}),
+          ...(input.months !== undefined ? { months: input.months } : {}),
           onBatch: (batch, fetched, total) => {
             stderr.write(`  Batch ${batch}: ${fetched}/${total}\n`);
           },
@@ -518,6 +723,46 @@ export async function runCli(argv = [], io = {}) {
         return 0;
       }
 
+      case 'get-tags': {
+        if (assertNoArgs(rest, { allowEmptyJson: true }).help) {
+          stdout.write(HELP_TEXT + '\n');
+          return 0;
+        }
+        const token = loadToken();
+        writeJson(stdout, await getTagsOp(token));
+        return 0;
+      }
+
+      case 'get-categories': {
+        if (assertNoArgs(rest, { allowEmptyJson: true }).help) {
+          stdout.write(HELP_TEXT + '\n');
+          return 0;
+        }
+        const token = loadToken();
+        writeJson(stdout, await getCategoriesOp(token));
+        return 0;
+      }
+
+      case 'get-transaction':
+      case 'transaction': {
+        const { flags, positionals, help } = parseArgs(rest, { valueFlags: ['--json'] });
+        if (help) {
+          stdout.write(HELP_TEXT + '\n');
+          return 0;
+        }
+        let input;
+        if (flags['--json'] !== undefined) {
+          assertOnlyJsonFlag(flags, positionals);
+          input = parseJsonObject(flags['--json'], '--json');
+        } else {
+          assertExactPositionals(positionals, 1, 'get-transaction <id> | --json \'{"id":"..."}\'');
+          input = { id: positionals[0] };
+        }
+        const token = loadToken();
+        writeJson(stdout, await getTransactionOp(token, input));
+        return 0;
+      }
+
       case 'list-rules':
       case 'rules': {
         if (assertNoArgs(rest, { allowEmptyJson: true }).help) {
@@ -526,6 +771,25 @@ export async function runCli(argv = [], io = {}) {
         }
         const token = loadToken();
         writeJson(stdout, await listRulesOp(token));
+        return 0;
+      }
+
+      case 'preview-rule': {
+        const { flags, positionals, help } = parseArgs(rest, { valueFlags: ['--json'] });
+        if (help) {
+          stdout.write(HELP_TEXT + '\n');
+          return 0;
+        }
+        let input;
+        if (flags['--json'] !== undefined) {
+          assertOnlyJsonFlag(flags, positionals);
+          input = parseJsonObject(flags['--json'], '--json');
+        } else {
+          assertExactPositionals(positionals, 1, 'preview-rule <json> | --json \'<json>\'');
+          input = parseJsonObject(positionals[0], 'rule preview payload');
+        }
+        const token = loadToken();
+        writeJson(stdout, await previewRuleOp(token, input));
         return 0;
       }
 
@@ -843,6 +1107,19 @@ export async function runCli(argv = [], io = {}) {
         }
         const token = loadToken();
         writeJson(stdout, await markStreamNotRecurringOp(token, input));
+        return 0;
+      }
+
+      // ── Raw GraphQL escape hatch (CLI-only, auth required) ──
+
+      case 'graphql': {
+        const parsed = parseGraphqlArgs(rest);
+        if (parsed.help) {
+          stdout.write(HELP_TEXT + '\n');
+          return 0;
+        }
+        const token = loadToken();
+        writeJson(stdout, await executeGraphqlOp(token, parsed.input));
         return 0;
       }
 
