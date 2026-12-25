@@ -4,6 +4,7 @@
  */
 
 import fs from 'node:fs';
+import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { UPSERT_TRANSACTION_SQL, transactionToRow } from './mirror.js';
 
@@ -20,6 +21,7 @@ import { UPSERT_TRANSACTION_SQL, transactionToRow } from './mirror.js';
 export function importTransactions(data, dbPath) {
   const { transactions, mode, fetchedAt, totalCount } = data;
   const isPartial = mode === 'partial';
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const dbExists = fs.existsSync(dbPath);
 
   // Only drop the DB for full rebuilds

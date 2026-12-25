@@ -64,6 +64,13 @@ describe('db module', () => {
         /Database not found/
       );
     });
+
+    it('blocks mutating PRAGMA statements at the SQLite read-only layer', () => {
+      assert.throws(
+        () => db.queryDb('PRAGMA user_version = 99', FIXTURE_DB),
+        /readonly/i
+      );
+    });
   });
 
   describe('getSchema', () => {

@@ -21,6 +21,19 @@ export function extractCsrfFromCookie(cookie) {
   return m ? m[1] : null;
 }
 
+function readTokenFile(p) {
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
+  } catch {
+    throw new Error(`Invalid JSON in credential file ${p}`);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`Invalid credential format in ${p} (expected JSON object)`);
+  }
+  return parsed;
+}
+
 /**
  * Load Monarch auth credentials. Priority: MONARCH_TOKEN > MONARCH_COOKIE > file.
  * Returns either a legacy token string or a cookie auth object:
@@ -57,7 +70,7 @@ export function loadToken(tokenPath) {
     );
   }
 
-  const data = JSON.parse(fs.readFileSync(p, 'utf8'));
+  const data = readTokenFile(p);
   if (data.cookie) {
     const csrfToken = data.csrfToken || extractCsrfFromCookie(data.cookie);
     if (!csrfToken) {
@@ -116,33 +129,37 @@ export function buildAuthHeaders(auth) {
 /**
  * Get credential status info as a structured, redacted object.
  * @param {string} [tokenPath] - Override credential file path
- * @returns {{ source: string, authType?: string, token: string|null, capturedAt?: string, age?: string, path?: string }}
+ * @returns {{ source: string, authType?: string, token: string|null, valid?: boolean, csrfPresent?: boolean, capturedAt?: string, age?: string, path?: string }}
  */
 export function tokenStatus(tokenPath) {
   if (process.env.MONARCH_TOKEN) {
     return {
       source: 'MONARCH_TOKEN environment variable',
       authType: 'token',
+      valid: true,
       token: process.env.MONARCH_TOKEN.substring(0, 8) + '...',
     };
   }
 
   if (process.env.MONARCH_COOKIE) {
     const csrf = process.env.MONARCH_CSRF_TOKEN || extractCsrfFromCookie(process.env.MONARCH_COOKIE) || '';
+    const csrfPresent = Boolean(csrf);
     return {
       source: 'MONARCH_COOKIE environment variable',
       authType: 'cookie',
-      token: `cookie (csrf ${csrf.substring(0, 8)}...)`,
+      valid: csrfPresent,
+      csrfPresent,
+      token: csrfPresent ? `cookie (csrf ${csrf.substring(0, 8)}...)` : 'cookie (missing csrftoken)',
     };
   }
 
   const p = tokenPath ?? defaultTokenPath;
 
   if (!fs.existsSync(p)) {
-    return { source: 'none', token: null };
+    return { source: 'none', valid: false, token: null };
   }
 
-  const data = JSON.parse(fs.readFileSync(p, 'utf8'));
+  const data = readTokenFile(p);
   const age = Date.now() - new Date(data.capturedAt).getTime();
   const mins = Math.floor(age / 60000);
   const hours = Math.floor(mins / 60);
@@ -152,10 +169,13 @@ export function tokenStatus(tokenPath) {
 
   if (data.cookie) {
     const csrf = data.csrfToken || extractCsrfFromCookie(data.cookie) || '';
+    const csrfPresent = Boolean(csrf);
     return {
       source: data.source || 'unknown',
       authType: 'cookie',
-      token: `cookie (csrf ${csrf.substring(0, 8)}...)`,
+      valid: csrfPresent,
+      csrfPresent,
+      token: csrfPresent ? `cookie (csrf ${csrf.substring(0, 8)}...)` : 'cookie (missing csrftoken)',
       capturedAt: data.capturedAt,
       age: ageStr,
       path: p,
@@ -165,6 +185,7 @@ export function tokenStatus(tokenPath) {
   return {
     source: data.source || 'unknown',
     authType: 'token',
+    valid: Boolean(data.token),
     token: (data.token || '').substring(0, 8) + '...',
     capturedAt: data.capturedAt,
     age: ageStr,

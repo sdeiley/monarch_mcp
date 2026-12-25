@@ -3,6 +3,7 @@
  * Fetches transactions from Monarch API and imports into local SQLite.
  */
 
+import fs from 'node:fs';
 import { fetchTransactions } from './fetch.js';
 import { importTransactions } from './import.js';
 import { resolveDataDir, resolveDbPath } from './config.js';
@@ -21,6 +22,7 @@ import { resolveDataDir, resolveDbPath } from './config.js';
 export async function refreshDb(token, options = {}) {
   const { mode = 'recent', dataDir, since, months, onBatch } = options;
   const dir = dataDir ?? resolveDataDir();
+  fs.mkdirSync(dir, { recursive: true });
   const dbPath = resolveDbPath(dir);
 
   const data = await fetchTransactions({
