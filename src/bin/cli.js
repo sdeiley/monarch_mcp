@@ -254,10 +254,16 @@ function parseArgs(tokens, { valueFlags = [], booleanFlags = [] } = {}) {
       const name = token.slice(0, eqIdx);
       const val = token.slice(eqIdx + 1);
       if (valueSet.has(name)) {
+        if (Object.hasOwn(flags, name)) {
+          throw new Error(`Duplicate flag: ${name}`);
+        }
         flags[name] = val;
         continue;
       }
       if (boolSet.has(name)) {
+        if (Object.hasOwn(flags, name)) {
+          throw new Error(`Duplicate flag: ${name}`);
+        }
         flags[name] = parseBooleanFlag(val, name);
         continue;
       }
@@ -265,6 +271,9 @@ function parseArgs(tokens, { valueFlags = [], booleanFlags = [] } = {}) {
     }
 
     if (valueSet.has(token)) {
+      if (Object.hasOwn(flags, token)) {
+        throw new Error(`Duplicate flag: ${token}`);
+      }
       if (i + 1 >= tokens.length) {
         throw new Error(`Missing value for ${token}`);
       }
@@ -277,6 +286,9 @@ function parseArgs(tokens, { valueFlags = [], booleanFlags = [] } = {}) {
     }
 
     if (boolSet.has(token)) {
+      if (Object.hasOwn(flags, token)) {
+        throw new Error(`Duplicate flag: ${token}`);
+      }
       flags[token] = true;
       continue;
     }
@@ -312,12 +324,14 @@ Next steps:
 }
 
 function parseRefreshArgs(tokens, forceJsonOutput) {
-  let fullFlag;
+  let fullSeen = false;
+  let fullRaw;
   let modeFlag;
   let sinceFlag;
-  let monthsFlag;
+  let monthsRaw;
+  let jsonFlagSeen = false;
   let jsonOutput = forceJsonOutput;
-  let jsonInput;
+  let jsonPayloadRaw;
 
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
@@ -325,14 +339,25 @@ function parseRefreshArgs(tokens, forceJsonOutput) {
       return { help: true };
     }
     if (token === '--full') {
-      fullFlag = true;
+      if (fullSeen) {
+        throw new Error('Duplicate flag: --full');
+      }
+      fullSeen = true;
+      fullRaw = 'true';
       continue;
     }
     if (token.startsWith('--full=')) {
-      fullFlag = parseBooleanFlag(token.slice('--full='.length), '--full');
+      if (fullSeen) {
+        throw new Error('Duplicate flag: --full');
+      }
+      fullSeen = true;
+      fullRaw = token.slice('--full='.length);
       continue;
     }
     if (token === '--mode') {
+      if (modeFlag !== undefined) {
+        throw new Error('Duplicate flag: --mode');
+      }
       if (i + 1 >= tokens.length || tokens[i + 1].startsWith('-')) {
         throw new Error('Missing value for --mode');
       }
@@ -340,10 +365,16 @@ function parseRefreshArgs(tokens, forceJsonOutput) {
       continue;
     }
     if (token.startsWith('--mode=')) {
+      if (modeFlag !== undefined) {
+        throw new Error('Duplicate flag: --mode');
+      }
       modeFlag = token.slice('--mode='.length);
       continue;
     }
     if (token === '--since') {
+      if (sinceFlag !== undefined) {
+        throw new Error('Duplicate flag: --since');
+      }
       if (i + 1 >= tokens.length || isFlagToken(tokens[i + 1])) {
         throw new Error('Missing value for --since');
       }
@@ -351,42 +382,53 @@ function parseRefreshArgs(tokens, forceJsonOutput) {
       continue;
     }
     if (token.startsWith('--since=')) {
+      if (sinceFlag !== undefined) {
+        throw new Error('Duplicate flag: --since');
+      }
       sinceFlag = token.slice('--since='.length);
       continue;
     }
     if (token === '--months') {
+      if (monthsRaw !== undefined) {
+        throw new Error('Duplicate flag: --months');
+      }
       if (i + 1 >= tokens.length || isFlagToken(tokens[i + 1])) {
         throw new Error('Missing value for --months');
       }
-      monthsFlag = parsePositiveInteger(tokens[++i], '--months');
+      monthsRaw = tokens[++i];
       continue;
     }
     if (token.startsWith('--months=')) {
-      monthsFlag = parsePositiveInteger(token.slice('--months='.length), '--months');
+      if (monthsRaw !== undefined) {
+        throw new Error('Duplicate flag: --months');
+      }
+      monthsRaw = token.slice('--months='.length);
       continue;
     }
     if (token === '--json') {
+      if (jsonFlagSeen) {
+        throw new Error('Duplicate flag: --json (cannot specify --json more than once).');
+      }
+      jsonFlagSeen = true;
       jsonOutput = true;
       const next = tokens[i + 1];
       if (next !== undefined && !next.startsWith('-')) {
-        if (jsonInput !== undefined) {
-          throw new Error('Cannot specify --json payload more than once.');
-        }
-        jsonInput = parseJsonObject(tokens[++i], '--json');
+        jsonPayloadRaw = tokens[++i];
       }
       continue;
     }
     if (token.startsWith('--json=')) {
+      if (jsonFlagSeen) {
+        throw new Error('Duplicate flag: --json (cannot specify --json more than once).');
+      }
+      jsonFlagSeen = true;
       const val = token.slice('--json='.length);
       if (val === 'true' || val === 'false' || val === '1' || val === '0') {
         const enabled = parseBooleanFlag(val, '--json');
         jsonOutput = forceJsonOutput || enabled;
       } else {
-        if (jsonInput !== undefined) {
-          throw new Error('Cannot specify --json payload more than once.');
-        }
         jsonOutput = true;
-        jsonInput = parseJsonObject(val, '--json');
+        jsonPayloadRaw = val;
       }
       continue;
     }
@@ -396,12 +438,16 @@ function parseRefreshArgs(tokens, forceJsonOutput) {
     throw new Error(`Unexpected argument: ${token}`);
   }
 
-  if (jsonInput !== undefined) {
-    if (fullFlag !== undefined || modeFlag !== undefined || sinceFlag !== undefined || monthsFlag !== undefined) {
+  if (jsonPayloadRaw !== undefined) {
+    const jsonInput = parseJsonObject(jsonPayloadRaw, '--json');
+    if (fullSeen || modeFlag !== undefined || sinceFlag !== undefined || monthsRaw !== undefined) {
       throw new Error('Cannot combine --json payload with --full, --mode, --since, or --months.');
     }
     return { help: false, input: jsonInput, jsonOutput };
   }
+
+  const fullFlag = fullSeen ? parseBooleanFlag(fullRaw, '--full') : undefined;
+  const monthsFlag = monthsRaw !== undefined ? parsePositiveInteger(monthsRaw, '--months') : undefined;
 
   if (fullFlag !== undefined && modeFlag !== undefined) {
     throw new Error('Cannot combine --full with --mode.');

@@ -209,10 +209,11 @@ describe('CLI live commands and argument validation (in-process runCli with stri
     let i = 0;
     const calls = [];
     globalThis.fetch = (url, opts) => {
+      const body = opts?.body ? JSON.parse(opts.body) : null;
+      calls.push({ url, opts, body });
       if (i >= payloads.length) {
         throw new Error(`Unexpected fetch #${i + 1} (only ${payloads.length} queued)`);
       }
-      calls.push({ url, opts, body: JSON.parse(opts.body) });
       const data = payloads[i++];
       return Promise.resolve({
         ok: true,
@@ -301,7 +302,7 @@ describe('CLI live commands and argument validation (in-process runCli with stri
     assert.equal(calls.length, 0);
   });
 
-  it('refresh supports --since, --since=, --months, --months=, --json combinations, and JSON payloads', async () => {
+  it('refresh supports --since, --since=, --months, --months=, --json=true/false, and JSON payloads', async () => {
     const calls = mockFetchStrict(
       { allTransactions: { totalCount: 1, results: [makeTxn({ id: 'txn-s1' })] } },
       { allTransactions: { totalCount: 1, results: [makeTxn({ id: 'txn-s2' })] } },
@@ -309,6 +310,8 @@ describe('CLI live commands and argument validation (in-process runCli with stri
       { allTransactions: { totalCount: 1, results: [makeTxn({ id: 'txn-m2' })] } },
       { allTransactions: { totalCount: 1, results: [makeTxn({ id: 'txn-j1' })] } },
       { allTransactions: { totalCount: 1, results: [makeTxn({ id: 'txn-j2' })] } },
+      { allTransactions: { totalCount: 1, results: [makeTxn({ id: 'txn-jt' })] } },
+      { allTransactions: { totalCount: 1, results: [makeTxn({ id: 'txn-jf' })] } },
     );
 
     const cap1 = makeIo();
@@ -341,7 +344,17 @@ describe('CLI live commands and argument validation (in-process runCli with stri
     const cap6 = makeIo();
     assert.equal(await runCli(['refresh_transactions', '--json', '{"months":6}'], cap6.io), 0);
     assert.equal(JSON.parse(cap6.stdout).imported, 1);
-    assert.equal(calls.length, 6);
+
+    const cap7 = makeIo();
+    assert.equal(await runCli(['refresh', '--json=true', '--since', '2026-01-01'], cap7.io), 0);
+    assert.equal(JSON.parse(cap7.stdout).imported, 1);
+    assert.deepEqual(calls[6].body.variables.filters, { startDate: '2026-01-01' });
+
+    const cap8 = makeIo();
+    assert.equal(await runCli(['refresh', '--json=false', '--since', '2026-01-01'], cap8.io), 0);
+    assert.match(cap8.stdout, /^Database updated with 1 transactions since 2026-01-01\n$/);
+    assert.deepEqual(calls[7].body.variables.filters, { startDate: '2026-01-01' });
+    assert.equal(calls.length, 8);
   });
 
   it('get-tags, get-categories, get-transaction (and aliases), and preview-rule work end-to-end', async () => {
@@ -501,6 +514,8 @@ describe('CLI live commands and argument validation (in-process runCli with stri
       [['graphql', '{ x }', '--operation-name', ''], /operationName must be a non-empty string/i],
       [['graphql', '--json', '{"query":""}'], /query must be a non-empty string/i],
       [['graphql', '--json', '{"query":"{ x }","operationName":"   "}'], /operationName must be a non-empty string/i],
+      [['graphql', '--file', tmpDir], /Failed to read GraphQL query file/i],
+      [['graphql', '--json', '{"query":"{ x }","variables":null}'], /variables must be a JSON object/i],
     ];
     for (const [argv, pattern] of badGqlCases) {
       const cap = makeIo();
@@ -782,11 +797,36 @@ describe('CLI live commands and argument validation (in-process runCli with stri
       [['graphql', '--file', '--variables', '{}'], /Missing value for --file/],
       [['graphql', '-x'], /Unknown flag: -x/],
       [['graphql', '--bogus'], /Unknown flag: --bogus/],
+      // Duplicate flags on refresh
+      [['refresh', '--since', '2026-02-30', '--since', '2026-01-01'], /Duplicate flag: --since/],
+      [['refresh', '--since=2026-01-01', '--since=2026-02-01'], /Duplicate flag: --since/],
+      [['refresh', '--months', '1201', '--months', '6'], /Duplicate flag: --months/],
+      [['refresh', '--months=3', '--months', '6'], /Duplicate flag: --months/],
+      [['refresh', '--mode', 'full', '--mode', 'recent', '--since', '2026-01-01'], /Duplicate flag: --mode/],
+      [['refresh', '--full', '--full'], /Duplicate flag: --full/],
+      [['refresh', '--full', '--full=false'], /Duplicate flag: --full/],
+      [['refresh', '--json', '{"since":"2026-01-01"}', '--json=false'], /Duplicate flag: --json/],
+      [['refresh', '--json=false', '--json', '{"since":"2026-01-01"}'], /Duplicate flag: --json/],
+      [['refresh', '--json', '{"since":"2026-01-01"}', '--json=true'], /Duplicate flag: --json/],
+      [['refresh', '--json=true', '--json', '{"since":"2026-01-01"}'], /Duplicate flag: --json/],
+      [['refresh', '--json', '{"since":"2026-01-01"}', '--json'], /Duplicate flag: --json/],
+      [['refresh', '--json', '--json', '{"since":"2026-01-01"}'], /Duplicate flag: --json/],
+      [['refresh', '--json', '--json'], /Duplicate flag: --json/],
+      [['refresh', '--json', '{"x":"--help"}'], /Unknown refresh field/],
+      // Duplicate flags on graphql & parseArgs commands
+      [['graphql', '{ x }', '--variables', '{bad', '--variables', '{}'], /Duplicate flag: --variables/],
+      [['graphql', '{ x }', '--vars', '{"a":1}', '--vars={"b":2}'], /Duplicate flag: --vars/],
+      [['graphql', '{ x }', '--operation-name', 'A', '--operation-name', 'B'], /Duplicate flag: --operation-name/],
+      [['graphql', '--json', '{"query":"{ a }"}', '--json', '{"query":"{ b }"}'], /Duplicate flag: --json/],
+      [['set-budget-amount', '--amount', '100', '--month', '2026-12', '--flex', '--flex'], /Duplicate flag: --flex/],
     ];
 
     const emptyGqlFile = path.join(tmpDir, 'empty.gql');
     fs.writeFileSync(emptyGqlFile, '   \n');
+    const validGqlFile = path.join(tmpDir, 'valid.gql');
+    fs.writeFileSync(validGqlFile, '{ categories { id } }\n');
     errorCases.push([['graphql', '--file', emptyGqlFile], /query must be a non-empty string/]);
+    errorCases.push([['graphql', '--file', '/nonexistent.gql', '--file', validGqlFile], /Duplicate flag: --file/]);
 
     for (const [argv, pattern] of errorCases) {
       const cap = makeIo();
@@ -795,7 +835,7 @@ describe('CLI live commands and argument validation (in-process runCli with stri
       assert.match(cap.stderr, pattern, `unexpected stderr for ${argv.join(' ')}: ${cap.stderr}`);
     }
 
-    // Subcommand -h prints help and exits 0 without touching the API or reading files
+    // Subcommand -h / --help prints help and exits 0 without touching the API or reading files
     for (const argv of [
       ['delete-rule', '-h'],
       ['stats', '-h'],
@@ -805,6 +845,9 @@ describe('CLI live commands and argument validation (in-process runCli with stri
       ['preview-rule', '-h'],
       ['graphql', '-h'],
       ['graphql', '--file', '/nonexistent/path/ignored.gql', '--help'],
+      ['refresh', '--months', 'abc', '--help'],
+      ['refresh', '--json', '{', '--help'],
+      ['refresh', '--since', '2026-02-30', '--help'],
     ]) {
       const helpCap = makeIo();
       assert.equal(await runCli(argv, helpCap.io), 0, `expected exit 0 for ${argv.join(' ')}`);
