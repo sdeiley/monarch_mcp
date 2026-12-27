@@ -59,8 +59,10 @@ export async function fetchTransactions(options = {}) {
 
   const filters = startDate ? { startDate } : {};
 
+  const targetUrl = process.env.MONARCH_API_URL || API_URL;
+
   async function fetchBatch(offset) {
-    const resp = await fetch(API_URL, {
+    const resp = await fetch(targetUrl, {
       method: 'POST',
       headers: buildAuthHeaders(token),
       body: JSON.stringify({

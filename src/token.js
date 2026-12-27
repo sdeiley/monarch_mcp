@@ -35,14 +35,22 @@ function readTokenFile(p) {
 }
 
 /**
- * Load Monarch auth credentials. Priority: MONARCH_TOKEN > MONARCH_COOKIE > file.
- * Returns either a legacy token string or a cookie auth object:
+ * Load Monarch auth credentials. Priority: MONARCH_PROXY_TOKEN > MONARCH_TOKEN > MONARCH_COOKIE > file.
+ * Returns a legacy token string, a proxy auth object ({ authType: 'proxy', proxyToken }),
+ * or a cookie auth object:
  *   { authType: 'cookie', cookie, csrfToken, deviceUuid?, monarchClient?, clientVersion? }
  * @param {string} [tokenPath] - Override credential file path (defaults to ~/.monarch-token)
  * @returns {string|object}
  * @throws {Error} If no valid credentials are found
  */
 export function loadToken(tokenPath) {
+  if (process.env.MONARCH_PROXY_TOKEN) {
+    return {
+      authType: 'proxy',
+      proxyToken: process.env.MONARCH_PROXY_TOKEN,
+    };
+  }
+
   if (process.env.MONARCH_TOKEN) {
     return process.env.MONARCH_TOKEN;
   }
@@ -65,7 +73,7 @@ export function loadToken(tokenPath) {
   if (!fs.existsSync(p)) {
     throw new Error(
       'No auth token found.\n' +
-      '  - Set MONARCH_TOKEN or MONARCH_COOKIE environment variable\n' +
+      '  - Set MONARCH_PROXY_TOKEN, MONARCH_TOKEN, or MONARCH_COOKIE environment variable\n' +
       '  - Or create a token file at ' + p
     );
   }
@@ -94,11 +102,18 @@ export function loadToken(tokenPath) {
 }
 
 /**
- * Build GraphQL request headers for either legacy string tokens or cookie+CSRF credentials.
+ * Build GraphQL request headers for proxy bearer tokens, legacy string tokens, or cookie+CSRF credentials.
  * @param {string|object} auth
  * @returns {Record<string, string>}
  */
 export function buildAuthHeaders(auth) {
+  if (auth && typeof auth === 'object' && auth.authType === 'proxy' && auth.proxyToken) {
+    return {
+      'Authorization': `Bearer ${auth.proxyToken}`,
+      'Content-Type': 'application/json',
+    };
+  }
+
   if (typeof auth === 'string' && auth) {
     return {
       'Authorization': `Token ${auth}`,
@@ -129,9 +144,19 @@ export function buildAuthHeaders(auth) {
 /**
  * Get credential status info as a structured, redacted object.
  * @param {string} [tokenPath] - Override credential file path
- * @returns {{ source: string, authType?: string, token: string|null, valid?: boolean, csrfPresent?: boolean, capturedAt?: string, age?: string, path?: string }}
+ * @returns {{ source: string, authType?: string, token: string|null, valid?: boolean, endpoint?: string, csrfPresent?: boolean, capturedAt?: string, age?: string, path?: string }}
  */
 export function tokenStatus(tokenPath) {
+  if (process.env.MONARCH_PROXY_TOKEN) {
+    return {
+      source: 'MONARCH_PROXY_TOKEN environment variable',
+      authType: 'proxy',
+      valid: true,
+      endpoint: process.env.MONARCH_API_URL || 'https://api.monarch.com/graphql',
+      token: process.env.MONARCH_PROXY_TOKEN.substring(0, 8) + '...',
+    };
+  }
+
   if (process.env.MONARCH_TOKEN) {
     return {
       source: 'MONARCH_TOKEN environment variable',

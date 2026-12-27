@@ -154,4 +154,35 @@ describe('fetchTransactions', () => {
       /HTTP 401/
     );
   });
+
+  it('uses MONARCH_API_URL override and Bearer header for proxy auth', async () => {
+    const prevUrl = process.env.MONARCH_API_URL;
+    process.env.MONARCH_API_URL = 'https://proxy.example.run.app/graphql';
+    let capturedUrl;
+    let capturedHeaders;
+    globalThis.fetch = (url, opts) => {
+      capturedUrl = url;
+      capturedHeaders = opts.headers;
+      return Promise.resolve({
+        ok: true,
+        json: () => Promise.resolve({
+          data: { allTransactions: { totalCount: 1, results: [{ id: 'txn-proxy' }] } },
+        }),
+      });
+    };
+
+    try {
+      const result = await fetchTransactions({
+        token: { authType: 'proxy', proxyToken: 'proxy-secret-123' },
+        mode: 'recent',
+      });
+      assert.equal(capturedUrl, 'https://proxy.example.run.app/graphql');
+      assert.equal(capturedHeaders['Authorization'], 'Bearer proxy-secret-123');
+      assert.equal(capturedHeaders['Cookie'], undefined);
+      assert.equal(result.transactions[0].id, 'txn-proxy');
+    } finally {
+      if (prevUrl === undefined) delete process.env.MONARCH_API_URL;
+      else process.env.MONARCH_API_URL = prevUrl;
+    }
+  });
 });

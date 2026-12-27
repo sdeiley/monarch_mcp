@@ -46,7 +46,8 @@ export async function graphqlRequest(token, query, variables = {}, operationName
     payload.operationName = operationName.trim();
   }
 
-  const resp = await fetch(API_URL, {
+  const targetUrl = process.env.MONARCH_API_URL || API_URL;
+  const resp = await fetch(targetUrl, {
     method: 'POST',
     headers: buildAuthHeaders(token),
     body: JSON.stringify(payload),

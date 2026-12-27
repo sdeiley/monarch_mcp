@@ -23,6 +23,8 @@ describe('token module', () => {
     } else {
       delete process.env.MONARCH_TOKEN;
     }
+    delete process.env.MONARCH_PROXY_TOKEN;
+    delete process.env.MONARCH_API_URL;
     delete process.env.MONARCH_COOKIE;
     delete process.env.MONARCH_CSRF_TOKEN;
     // Clean up fixture token file
@@ -164,6 +166,30 @@ describe('token module', () => {
       const auth = token.loadToken(FIXTURE_TOKEN_PATH);
       assert.equal(auth.authType, 'cookie');
       assert.equal(auth.csrfToken, 'c2');
+    });
+
+    it('loads MONARCH_PROXY_TOKEN with highest priority and builds Bearer header', () => {
+      savedEnv = process.env.MONARCH_TOKEN;
+      process.env.MONARCH_TOKEN = 'legacy-loses';
+      process.env.MONARCH_COOKIE = 'sessionid=s2; csrftoken=c2';
+      process.env.MONARCH_PROXY_TOKEN = 'proxy-token-abcdef123456';
+      process.env.MONARCH_API_URL = 'https://proxy.example.run.app/graphql';
+
+      const auth = token.loadToken(FIXTURE_TOKEN_PATH);
+      assert.deepEqual(auth, { authType: 'proxy', proxyToken: 'proxy-token-abcdef123456' });
+
+      const headers = token.buildAuthHeaders(auth);
+      assert.equal(headers.Authorization, 'Bearer proxy-token-abcdef123456');
+      assert.equal(headers['Content-Type'], 'application/json');
+      assert.equal(headers.Cookie, undefined);
+
+      const status = token.tokenStatus(FIXTURE_TOKEN_PATH);
+      assert.equal(status.source, 'MONARCH_PROXY_TOKEN environment variable');
+      assert.equal(status.authType, 'proxy');
+      assert.equal(status.valid, true);
+      assert.equal(status.endpoint, 'https://proxy.example.run.app/graphql');
+      assert.equal(status.token, 'proxy-to...');
+      assert.ok(!status.token.includes('abcdef123456'));
     });
   });
 });
